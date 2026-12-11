@@ -90,6 +90,14 @@ make build-modules FORGE_ARGS=--reuse-output MODULES='clk-dummy' INCREMENTAL=1
 
 The equivalent CLI is `build-modules --module clk-dummy --incremental`. Repeat `--module` to select more modules. The builder compiles modules that share a Kbuild group together and rebuilds affected consumers when a provider's CRC changes. Incremental builds retain objects from both passes, verify reused binaries by per-module SHA-256, and update delivered modules after every final group succeeds. After editing kernel sources, first run `make kernel FORGE_ARGS=--reuse-output`. Then rerun staging, repackage both vendor images, and run `verify`.
 
+To compile only selected external groups while leaving unrelated stale caches untouched:
+
+```sh
+make build-modules MODULES=ufs_qcom ONLY_SELECTED=1 INCREMENTAL=1 FORGE_ARGS=--reuse-output
+```
+
+`ONLY_SELECTED=1` maps to `--only-selected`. It builds the selected shared Kbuild groups with strict final modpost, vermagic and BTF checks, without expanding to unrelated stale modules or ABI consumers. Dependency symbols come from the current kernel and cached module indexes; missing dependencies fail the build. Results go to `selected-modules-receipt.json`, leaving the complete module receipt unchanged. This does not certify the remaining modules or images; complete the normal module build and validation before packaging.
+
 To build all module groups incrementally and refresh the images, run the following command.
 
 ```sh

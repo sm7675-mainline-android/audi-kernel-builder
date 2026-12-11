@@ -707,7 +707,10 @@ def build_modules(
     check_group: str | None = None,
     selected_modules: set[str] | None = None,
     incremental: bool = False,
+    only_selected: bool = False,
 ) -> dict[str, Any]:
+    if only_selected and not selected_modules:
+        raise PipelineError("--only-selected requires --module")
     if plan["unresolved"]:
         raise PipelineError("unresolved modules: " + ", ".join(plan["unresolved"]))
     if plan["ambiguous"]:
@@ -730,11 +733,14 @@ def build_modules(
         unknown = selected_modules - set(plan["modules"])
         if unknown:
             raise PipelineError("unknown modules: " + ", ".join(sorted(unknown)))
+        if only_selected and any(plan["modules"][name]["root"] == "kernel"
+                                 for name in selected_modules):
+            raise PipelineError("--only-selected supports external module groups; use kernel for tree modules")
         incremental = True
-        if not (output / "modules-receipt.json").is_file():
+        if not only_selected and not (output / "modules-receipt.json").is_file():
             raise PipelineError("targeted rebuild requires an existing module receipt")
     btf_refresh = set()
-    if incremental:
+    if incremental and not only_selected:
         stale = _stale_module_cache(
             output, set(plan["modules"]), previous_receipt, kernelrelease,
             find_tool("modinfo", env.get("PATH")),
@@ -1012,11 +1018,13 @@ def build_modules(
     for item in external:
         source_symvers = item["index_out"] / "Module.symvers"
         if not source_symvers.is_file():
+            if only_selected and item not in active_external:
+                continue
             raise PipelineError(f"missing cached index for {item['id']}; include its modules in --module")
         symvers_by_id[item["id"]] = _selected_symvers(
             source_symvers, item["group"], build_root / "selected-symvers" / f"{item['id']}.symvers"
         )
-    if selected_modules is not None:
+    if selected_modules is not None and not only_selected:
         modprobe = find_tool("modprobe", env.get("PATH"))
         while True:
             active_ids = {item["id"] for item in active_external}
@@ -1105,21 +1113,26 @@ def build_modules(
                 _kernel_module(kernel_out, group, module), modules_dir / f"{module}.ko"
             )
 
-    expected = set(plan["modules"])
-    actual = {path.stem for path in modules_dir.glob("*.ko")}
+    expected = ({name for item in active_external for name in item["group"]["modules"]}
+                | {name for name in selected_modules or []
+                   if plan["modules"][name]["root"] == "kernel"}) if only_selected else set(plan["modules"])
+    actual = {path.stem for path in modules_dir.glob("*.ko")
+              if not only_selected or path.stem in expected}
     if expected != actual:
         raise PipelineError(
             f"built module set differs from plan; missing={sorted(expected - actual)}, "
             f"extra={sorted(actual - expected)}"
         )
-    btf_report = audit_btf(kernel_out / "vmlinux", sorted(modules_dir.glob("*.ko")))
-    write_json(output / "logs/modules-btf-audit.json", btf_report)
+    built_paths = [modules_dir / f"{name}.ko" for name in sorted(actual)]
+    btf_report = audit_btf(kernel_out / "vmlinux", built_paths)
+    audit_name = "selected-modules-btf-audit.json" if only_selected else "modules-btf-audit.json"
+    write_json(output / "logs" / audit_name, btf_report)
     if btf_report["failures"]:
         raise PipelineError("rebuilt module BTF validation failed: " + "; ".join(btf_report["failures"]))
     strip = find_tool("llvm-strip", str(Path(args.toolchain).expanduser().resolve()))
     modinfo = find_tool("modinfo", env.get("PATH"))
     readelf = find_tool("llvm-readelf", str(Path(args.toolchain).expanduser().resolve()))
-    for module in sorted(modules_dir.glob("*.ko")):
+    for module in built_paths:
         vermagic = module_vermagic(module, modinfo, readelf)
         if not vermagic.startswith(kernelrelease):
             raise PipelineError(f"{module.name} vermagic does not match {kernelrelease}: {vermagic}")
@@ -1132,10 +1145,11 @@ def build_modules(
 
     receipt = {
         "kernelrelease": kernelrelease,
+        "scope": "selected" if only_selected else "all",
         "module_count": len(actual),
         "vendor_boot_count": len(plan["vendor_boot"]),
         "vendor_dlkm_count": len(plan["vendor_dlkm"]),
-        "external_groups": [item["id"] for item in external],
+        "external_groups": [item["id"] for item in (active_external if only_selected else external)],
         "rebuilt_modules": sorted(
             {name for item in active_external for name in item["group"]["modules"]}
             | {name for name in selected_modules or [] if plan["modules"][name]["root"] == "kernel"}
@@ -1143,7 +1157,7 @@ def build_modules(
         "incremental": incremental,
         "base_btf_sha256": btf_report["base_btf_sha256"],
         "btf_refreshed_modules": sorted(btf_refresh),
-        "module_sha256": {path.name: sha256_file(path) for path in sorted(modules_dir.glob("*.ko"))},
+        "module_sha256": {path.name: sha256_file(path) for path in built_paths},
         "reused_build_identity_sha256": previous_receipt.get("build_identity_sha256") if incremental else None,
     }
     return receipt

@@ -456,6 +456,58 @@ class BuildPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(PipelineError, "control character"):
             build_plan(self.target_dir / "target.toml", self.roots, plan_manifest)
 
+    def test_only_selected_build_does_not_expand_or_certify_stale_cache(self) -> None:
+        groups = []
+        for name in ("selected", "other"):
+            source = self.roots["msm"] / name
+            source.mkdir()
+            (source / "Makefile").write_text(f"obj-$(CONFIG_TEST) += {name}.o\n")
+            groups.append({"root": "msm", "path": name, "kind": "kbuild",
+                           "modules": [name], "configs": ["CONFIG_TEST"]})
+        output = self.root / "out"
+        (output / "modules").mkdir(parents=True)
+        (output / "modules/other.ko").write_bytes(b"stale cache")
+        plan = {"groups": groups, "unresolved": [], "ambiguous": {},
+                "modules": {name: {"root": "msm"} for name in ("selected", "other")},
+                "vendor_boot": ["selected"], "vendor_dlkm": ["other"]}
+        commands = []
+
+        def build(command, **kwargs):
+            commands.append(command)
+            if command[0] == "make":
+                self.assertTrue(any("/selected" in value for value in command if value.startswith("M=")))
+                module_out = next(Path(value[3:]) for value in command if value.startswith("MO="))
+                (module_out / "Module.symvers").touch()
+                (module_out / "selected.ko").write_bytes(b"new module")
+
+        with patch("buildsys.modules.run", side_effect=build), \
+                patch("buildsys.modules.find_tool", return_value=Path("/tools/tool")), \
+                patch("buildsys.modules.module_vermagic", return_value="test SMP"), \
+                patch("buildsys.modules._stale_module_cache") as stale, \
+                patch("buildsys.modules._affected_consumers") as consumers, \
+                patch("buildsys.modules.audit_btf", return_value={
+                    "failures": [], "base_btf_sha256": "base"}) as audit:
+            result = build_modules(
+                SimpleNamespace(jobs=1, toolchain=str(self.root / "llvm/bin")),
+                {}, self.roots, plan, output, output / "kernel-out", "test",
+                {"ARCH": "arm64"}, selected_modules={"selected"}, only_selected=True,
+            )
+        stale.assert_not_called()
+        consumers.assert_not_called()
+        self.assertEqual(sum(command[0] == "make" for command in commands), 2)
+        self.assertEqual(audit.call_args.args[1], [output / "modules/selected.ko"])
+        self.assertEqual(result["scope"], "selected")
+        self.assertEqual(result["rebuilt_modules"], ["selected"])
+        self.assertEqual(result["external_groups"], [_group_id(groups[0])])
+        self.assertEqual(set(result["module_sha256"]), {"selected.ko"})
+        self.assertEqual((output / "modules/other.ko").read_bytes(), b"stale cache")
+        self.assertFalse((output / "modules-receipt.json").exists())
+
+    def test_only_selected_requires_module_names(self) -> None:
+        with self.assertRaisesRegex(PipelineError, "requires --module"):
+            build_modules(None, {}, {}, {}, self.root, self.root, "test", {},
+                          only_selected=True)
+
     def test_cliffs_trace_paths_do_not_expand_current_macro(self) -> None:
         target = Path(__file__).resolve().parents[1] / "targets/cliffs/sm7675.toml"
         manifest = tomllib.loads(target.read_text())

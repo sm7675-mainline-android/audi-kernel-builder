@@ -89,6 +89,14 @@ make build-modules FORGE_ARGS=--reuse-output MODULES='clk-dummy' INCREMENTAL=1
 
 对应的 CLI 为 `build-modules --module clk-dummy --incremental`，`--module` 可重复指定。共享 Kbuild 组会一起编译，提供者的 CRC 改变时也会重编受影响的现有消费者。增量构建保留两个阶段的对象文件，用逐模块 SHA-256 验证复用的二进制，并在所有交付组成功后更新交付模块。修改内核源码后，先运行 `make kernel FORGE_ARGS=--reuse-output`。之后重新暂存、打包两份厂商镜像并执行 `verify`。
 
+只需编译指定外部模块组、允许其他模块缓存暂时失配时，使用：
+
+```sh
+make build-modules MODULES=ufs_qcom ONLY_SELECTED=1 INCREMENTAL=1 FORGE_ARGS=--reuse-output
+```
+
+`ONLY_SELECTED=1` 对应 CLI 的 `--only-selected`。它仅编译所选共享 Kbuild 组，执行严格的最终 modpost、vermagic 和 BTF 检查，不自动扩展到其他失效模块或 ABI 消费者。依赖符号由当前内核和已有模块索引提供；缺失依赖会报错。结果写入 `selected-modules-receipt.json`，不更新全量模块收据，也不代表整套模块或镜像已匹配。打包前仍需完成常规模块构建与校验。
+
 要对所有模块组执行增量构建并刷新镜像，可使用以下命令。
 
 ```sh

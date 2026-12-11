@@ -443,16 +443,20 @@ def modules_command(args: argparse.Namespace) -> int:
                         allow_reuse=args.reuse_output)
         plan = _plan(args, target, manifest, roots, output, require_complete=True)
         selected = set(args.module) if args.module else None
+        if args.only_selected and selected is None:
+            raise PipelineError("--only-selected requires --module")
         if selected is not None:
             _, release = _require_kernel_receipt(output)
             kernel_out = output / "kernel-out"
         else:
             kernel_out, release = prepare_kernel(args, manifest, roots, output, env)
         receipt = build_modules(args, manifest, roots, plan, output, kernel_out, release, env,
-                                selected_modules=selected, incremental=args.incremental)
+                                selected_modules=selected, incremental=args.incremental,
+                                only_selected=args.only_selected)
         receipt["plan_sha256"] = sha256_file(output / "plan.json")
         receipt["build_identity_sha256"] = sha256_file(output / "build-identity.json")
-        write_json(output / "modules-receipt.json", receipt)
+        receipt_name = "selected-modules-receipt.json" if args.only_selected else "modules-receipt.json"
+        write_json(output / receipt_name, receipt)
         (output / "module-failures.json").unlink(missing_ok=True)
         print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0
@@ -887,6 +891,8 @@ def parser() -> argparse.ArgumentParser:
         help="rebuild the source group owning this module; repeat for multiple modules")
     sub.choices["build-modules"].add_argument("--incremental", action="store_true",
         help="preserve external Kbuild object directories instead of starting clean")
+    sub.choices["build-modules"].add_argument("--only-selected", action="store_true",
+        help="build and validate only requested source groups; do not certify the complete module cache")
     return parser
 
 

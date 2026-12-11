@@ -18,6 +18,7 @@ PARTITION ?= all
 GROUP_ID ?=
 MODULE_JOBS ?=
 MODULES ?=
+ONLY_SELECTED ?= 0
 KERNELSU_SRC ?= $(CURDIR)/src/KernelSU
 INCREMENTAL ?= 0
 FORGE_ARGS ?=
@@ -59,7 +60,7 @@ kernel:
 	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) kernel
 
 build-modules:
-	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) build-modules $(foreach module,$(MODULES),--module $(module)) $(if $(filter 1,$(INCREMENTAL)),--incremental,)
+	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) build-modules $(foreach module,$(MODULES),--module $(module)) $(if $(filter 1,$(INCREMENTAL)),--incremental,) $(if $(filter 1,$(ONLY_SELECTED)),--only-selected,)
 
 kernelsu:
 	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) kernelsu --kernelsu-src "$(KERNELSU_SRC)" $(KERNELSU_ARGS)
