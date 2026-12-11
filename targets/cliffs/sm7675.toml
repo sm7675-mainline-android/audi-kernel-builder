@@ -405,7 +405,7 @@ rollback_index = 1790812800
 avb_os_version = "com.android.build.boot.os_version:17"
 avb_fingerprint = "com.android.build.boot.fingerprint:OnePlus/lineage_audi/audi:17/CP2A.260605.016/3:userdebug/release-keys"
 avb_security_patch = "com.android.build.boot.security_patch:2026-10-01"
-cmdline = "loglevel=8 ignore_loglevel oops=panic panic=10 reboot=cold,panic_warm enforcing=0 panic_console_replay=0 ftrace_dump_on_oops=0 log_buf_len=2M softlockup_panic=1 nmi_watchdog=panic,1 irqchip.gicv3_pseudo_nmi=1 watchdog_thresh=5 pstore.compress=none ramoops.mem_address=0x86000000 ramoops.mem_size=0x200000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x80000 ramoops.record_size=0x100000 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.max_reason=4 spl.enable=1 spl.fb=1 spl.halt=1 splashlog.replay=3 spl.bb=0x85e00000 spl.deadline_panic=1 spl.blk=0 spl.hang=30 spl.bootdump=0 spl.reboot_on_oops=1 spl.drop=arm-smmu;arm_smmu"
+cmdline = "loglevel=8 ignore_loglevel oops=panic panic=10 reboot=cold,panic_warm panic_console_replay=0 ftrace_dump_on_oops=0 log_buf_len=2M softlockup_panic=1 nmi_watchdog=panic,1 irqchip.gicv3_pseudo_nmi=1 watchdog_thresh=5 pstore.compress=none ramoops.mem_address=0x86000000 ramoops.mem_size=0x200000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x80000 ramoops.record_size=0x100000 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.max_reason=4 spl.enable=1 spl.fb=1 spl.halt=1 splashlog.replay=3 spl.bb=0x85e00000 spl.deadline_panic=1 spl.blk=0 spl.hang=30 spl.bootdump=0 spl.reboot_on_oops=1 spl.drop=arm-smmu;arm_smmu"
 
 [images.system_dlkm]
 modules_list = "modules/system_dlkm.list"
