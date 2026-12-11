@@ -6,10 +6,40 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from buildsys.abi import exported_crcs, import_failures, relocation_failures
+from buildsys.abi import exported_crcs, import_failures, kernel_vermagic, relocation_failures, vermagic_matches
 
 
 class DeliveredAbiTests(unittest.TestCase):
+    def test_versioned_module_can_reuse_a_different_release_suffix(self) -> None:
+        self.assertTrue(vermagic_matches("6.18.39-4k-gcc945903de85 SMP preempt modversions aarch64 ",
+                                        "6.18.39-4k SMP preempt modversions aarch64 ", True))
+
+    def test_unversioned_module_requires_identical_vermagic(self) -> None:
+        self.assertFalse(vermagic_matches("6.18-old SMP aarch64 ", "6.18-new SMP aarch64 ", False))
+        self.assertTrue(vermagic_matches("6.18 SMP aarch64 ", "6.18 SMP aarch64 ", False))
+
+    def test_module_flags_cannot_be_ignored_with_crcs(self) -> None:
+        self.assertFalse(vermagic_matches("6.18 SMP preempt modversions aarch64 ",
+                                         "6.18 SMP modversions aarch64 ", True))
+        self.assertFalse(vermagic_matches("", "6.18 SMP modversions aarch64 ", True))
+        self.assertFalse(vermagic_matches("6.18", "6.18", True))
+
+    @patch("buildsys.abi._tool_output")
+    def test_kernel_vermagic_is_read_from_the_symbol_section(self, output) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            header = bytearray(64)
+            header[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", header, 40, 64)
+            struct.pack_into("<HH", header, 58, 64, 2)
+            address = 0xFFFF800010000000
+            contents = b"6.18 SMP preempt modversions aarch64 \0"
+            sections = bytes(64) + struct.pack("<IIQQQQIIQQ", 0, 1, 2, address,
+                                               64 + 2 * 64, len(contents), 0, 0, 1, 0)
+            path = Path(directory) / "vmlinux"
+            path.write_bytes(header + sections + contents)
+            output.return_value = f"{address:016x} {len(contents):016x} d vermagic\n"
+            self.assertEqual(kernel_vermagic(path, Path("llvm-nm")), contents[:-1].decode())
+
     def test_module_provider_crc_is_checked(self) -> None:
         failures = import_failures("camcc.ko", {"qcom_cc_map": 1}, {},
                                    {"qcom_cc_map": [("clk-qcom.ko", 2)]})
