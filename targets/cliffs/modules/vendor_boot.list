@@ -82,7 +82,6 @@ thermal_minidump
 thermal_pause
 tmecom-intf
 hwkm
-ufshcd-crypto-qti
 videocc-pineapple
 buildvariant
 kernel_fb

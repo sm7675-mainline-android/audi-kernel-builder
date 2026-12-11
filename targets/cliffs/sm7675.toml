@@ -152,7 +152,7 @@ root_order = ["kernel", "msm", "vendor", "compat"]
 "qcom-cpufreq-hw" = { root = "msm", path = "drivers/cpufreq", config = "CONFIG_ARM_QCOM_CPUFREQ_HW" }
 "rdbg" = { root = "msm", path = "drivers/char", config = "CONFIG_MSM_RDBG", kcflags = ["-include linux/platform_device.h"] }
 "qcom-spmi-adc5-gen3" = { root = "msm", path = "drivers/iio/adc", config = "CONFIG_QCOM_SPMI_ADC5_GEN3" }
-"ufs_qcom" = { root = "kernel", path = "drivers/ufs/host", config = "CONFIG_SCSI_UFS_QCOM", output = "ufs-qcom" }
+"ufs_qcom" = { root = "msm", path = "drivers/ufs/host", makefile = "Makefile", config = "CONFIG_SCSI_UFS_QCOM", output = "ufs_qcom", kcflags = ["-I{root:kernel}/drivers/ufs/core"] }
 "oplus_trackpoint_report" = { root = "vendor", path = "qcom/opensource/display-drivers/oplus/common/trackpoint", config = "CONFIG_OPLUS_TRACKPOINT_REPORT" }
 "msm-mmrm" = { root = "vendor", path = "qcom/opensource/mmrm-driver/driver", make_vars = { CONFIG_MSM_MMRM = "y" }, kcflags = ["-DCONFIG_MSM_MMRM"] }
 "machine_dlkm" = { root = "vendor", path = "qcom/opensource/audio-kernel/asoc", config = "CONFIG_SND_SOC_PINEAPPLE", make_vars = { MODNAME = "machine_dlkm" }, kcflags = ["-include {root:vendor}/qcom/opensource/audio-kernel/config/pineappleautoconf.h"] }
