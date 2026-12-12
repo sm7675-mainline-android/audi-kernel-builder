@@ -119,6 +119,7 @@ root_order = ["kernel", "msm", "vendor", "compat"]
 [resolve.aliases]
 
 [resolve.overrides]
+"wcd937x_dlkm" = { root = "vendor", path = "qcom/opensource/audio-kernel/asoc/codecs/wcd937x", config = "CONFIG_SND_SOC_WCD937X", kcflags = ["-DCONFIG_MSM_CDC_PINCTRL_MODULE=1", "-DCONFIG_SND_SOC_WCD_MBHC_MODULE=1"] }
 "fsa4480-i2c" = { root = "msm", path = "drivers/soc/qcom", config = "CONFIG_QCOM_FSA4480_I2C", kcflags = ["-DCONFIG_OPLUS_AUDIO_SWITCH_GLINK=1"] }
 "leds-qti-tri-led" = { root = "msm", path = "drivers/leds", config = "CONFIG_LEDS_QTI_TRI_LED", kcflags = ["-DCONFIG_PWM_QTI_LPG_MODULE=1"] }
 "nxp-nci" = { root = "vendor", path = "nxp/opensource/driver", config = "CONFIG_NXP_NFC_I2C", make_vars = { NFC_ROOT = "{source}" } }
@@ -155,7 +156,7 @@ root_order = ["kernel", "msm", "vendor", "compat"]
 "ufs_qcom" = { root = "msm", path = "drivers/ufs/host", makefile = "Makefile", config = "CONFIG_SCSI_UFS_QCOM", output = "ufs_qcom", kcflags = ["-I{root:kernel}/drivers/ufs/core"] }
 "oplus_trackpoint_report" = { root = "vendor", path = "qcom/opensource/display-drivers/oplus/common/trackpoint", config = "CONFIG_OPLUS_TRACKPOINT_REPORT" }
 "msm-mmrm" = { root = "vendor", path = "qcom/opensource/mmrm-driver/driver", make_vars = { CONFIG_MSM_MMRM = "y" }, kcflags = ["-DCONFIG_MSM_MMRM"] }
-"machine_dlkm" = { root = "vendor", path = "qcom/opensource/audio-kernel/asoc", config = "CONFIG_SND_SOC_PINEAPPLE", make_vars = { MODNAME = "machine_dlkm" }, kcflags = ["-include {root:vendor}/qcom/opensource/audio-kernel/config/pineappleautoconf.h"] }
+"machine_dlkm" = { root = "vendor", path = "qcom/opensource/audio-kernel/asoc", config = "CONFIG_SND_SOC_PINEAPPLE", make_vars = { MODNAME = "machine_dlkm" }, kcflags = ["-DCONFIG_AUDIO_EXTEND_DRV_MODULE=1", "-include {root:vendor}/qcom/opensource/audio-kernel/config/pineappleautoconf.h"] }
 "oplus_bsp_tp_ft3681" = { root = "vendor", path = "oplus/kernel/touchpanel/oplus_touchscreen_v2/Focal/ft3681", config = "CONFIG_TOUCHPANEL_FOCAL_FT3681" }
 "oplus_bsp_tp_notify" = { root = "vendor", path = "oplus/kernel/touchpanel/touchpanel_notify", config = "CONFIG_TOUCHPANEL_NOTIFY" }
 "oplus_sensor_deviceinfo" = { root = "vendor", path = "oplus/sensor/kernel/qcom", kind = "bazel", sources = ["sensor/oplus_sensor_devinfo.c", "sensor/oplus_press_cali_info.c", "sensor/oplus_pad_als_info.c"] }
