@@ -503,6 +503,48 @@ class BuildPlanTests(unittest.TestCase):
         self.assertEqual((output / "modules/other.ko").read_bytes(), b"stale cache")
         self.assertFalse((output / "modules-receipt.json").exists())
 
+    def test_selected_kernel_modules_preserve_shared_indexes(self) -> None:
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                output = root / "kernel-out"
+                output.mkdir()
+                original = (
+                    "0x11111111 kernel_symbol vmlinux EXPORT_SYMBOL\n"
+                    "0x33333333 replaced drivers/slimbus/controller EXPORT_SYMBOL\n"
+                    "0x22222222 sibling drivers/slimbus/slimbus EXPORT_SYMBOL\n"
+                )
+                (output / "Module.symvers").write_text(original)
+                (output / "modules.order").write_text("all-modules.ko\n")
+                observed = []
+
+                def compile_selected(command, *, env, **kwargs):
+                    observed.extend(command)
+                    symbols = Path(env["KBUILD_EXTRA_SYMBOLS"])
+                    self.assertEqual(symbols.read_text(),
+                                     "0x22222222 sibling drivers/slimbus/slimbus EXPORT_SYMBOL\n")
+                    (output / "modules.order").unlink()
+                    (output / "Module.symvers").write_text(
+                        "0x44444444 replaced drivers/slimbus/controller EXPORT_SYMBOL\n")
+                    if fail:
+                        raise PipelineError("compile failed")
+
+                with patch("buildsys.modules.run", side_effect=compile_selected):
+                    if fail:
+                        with self.assertRaisesRegex(PipelineError, "compile failed"):
+                            _finalize_kernel_modules(
+                                root / "kernel", output, {"ARCH": "arm64"}, 4, [],
+                                root / "build.log", targets=["drivers/slimbus/controller.ko"])
+                    else:
+                        _finalize_kernel_modules(
+                            root / "kernel", output, {"ARCH": "arm64"}, 4, [],
+                            root / "build.log", targets=["drivers/slimbus/controller.ko"])
+                self.assertEqual(observed[-1], "drivers/slimbus/controller.ko")
+                self.assertNotIn("modules", observed)
+                self.assertEqual((output / "modules.order").read_text(), "all-modules.ko\n")
+                expected = original if fail else original.replace("0x33333333", "0x44444444")
+                self.assertEqual((output / "Module.symvers").read_text(), expected)
+
     def test_only_selected_requires_module_names(self) -> None:
         with self.assertRaisesRegex(PipelineError, "requires --module"):
             build_modules(None, {}, {}, {}, self.root, self.root, "test", {},

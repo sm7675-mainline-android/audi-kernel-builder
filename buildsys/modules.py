@@ -675,6 +675,7 @@ def _finalize_kernel_modules(
     jobs: int,
     extra_symvers: list[Path],
     log: Path,
+    targets: list[str] | None = None,
 ) -> None:
     kernel_env = env.copy()
     if extra_symvers:
@@ -691,7 +692,37 @@ def _finalize_kernel_modules(
         "make", "-C", str(kernel_root), f"O={kernel_out}",
         f"ARCH={env['ARCH']}", "LLVM=1", f"-j{jobs}", "modules",
     ]
-    run(command, env=kernel_env, log=log)
+    if targets is None:
+        run(command, env=kernel_env, log=log)
+        return
+
+    saved = {name: (kernel_out / name).read_bytes()
+             if (kernel_out / name).exists() else None
+             for name in ("modules.order", "Module.symvers")}
+    providers = {str(Path(target).with_suffix("")) for target in targets}
+    old_records = (saved["Module.symvers"] or b"").decode().splitlines()
+    retained = [line for line in old_records if line.split()[2] not in providers]
+    symbols = kernel_out.parent / "kernel-selected.symvers"
+    symbols.write_text("".join(line + "\n" for line in retained
+                               if line.split()[2] != "vmlinux"))
+    kernel_env["KBUILD_EXTRA_SYMBOLS"] = " ".join(
+        filter(None, (kernel_env.get("KBUILD_EXTRA_SYMBOLS"), str(symbols))))
+    command[-1:] = targets
+    try:
+        run(command, env=kernel_env, log=log)
+        new_records = (kernel_out / "Module.symvers").read_text().splitlines()
+        rebuilt = [line for line in new_records if line.split()[2] in providers]
+        merged = {line.split()[1]: line for line in retained + rebuilt}
+        ordered_symbols = dict.fromkeys(line.split()[1] for line in old_records + rebuilt)
+        saved["Module.symvers"] = "".join(
+            merged[name] + "\n" for name in ordered_symbols if name in merged).encode()
+    finally:
+        for name, content in saved.items():
+            path = kernel_out / name
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
 
 
 def build_modules(
@@ -733,9 +764,6 @@ def build_modules(
         unknown = selected_modules - set(plan["modules"])
         if unknown:
             raise PipelineError("unknown modules: " + ", ".join(sorted(unknown)))
-        if only_selected and any(plan["modules"][name]["root"] == "kernel"
-                                 for name in selected_modules):
-            raise PipelineError("--only-selected supports external module groups; use kernel for tree modules")
         incremental = True
         if not only_selected and not (output / "modules-receipt.json").is_file():
             raise PipelineError("targeted rebuild requires an existing module receipt")
@@ -1098,6 +1126,11 @@ def build_modules(
         _finalize_kernel_modules(
             roots["kernel"], kernel_out, env, jobs, list(symvers_by_id.values()),
             logs / "kernel-modules-final.log",
+            targets=sorted({str(Path(group["path"]) /
+                               f"{_output_name(group, name)}.ko")
+                            for group in plan["groups"] if group["root"] == "kernel"
+                            for name in group["modules"] if name in (selected_modules or set())})
+            if only_selected else None,
         )
     for item in active_external:
         for module in item["group"]["modules"]:

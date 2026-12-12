@@ -98,6 +98,8 @@ make build-modules MODULES=ufs_qcom ONLY_SELECTED=1 INCREMENTAL=1 FORGE_ARGS=--r
 
 `ONLY_SELECTED=1` maps to `--only-selected`. It builds the selected shared Kbuild groups with strict final modpost, vermagic and BTF checks, without expanding to unrelated stale modules or ABI consumers. Dependency symbols come from the current kernel and cached module indexes; missing dependencies fail the build. Results go to `selected-modules-receipt.json`, leaving the complete module receipt unchanged. This does not certify the remaining modules or images; complete the normal module build and validation before packaging.
 
+In-tree modules also support this option, for example `MODULES=slim-qcom-ngd-ctrl`. Only the corresponding `.ko` targets are passed to kernel Kbuild, preserving the complete `modules.order` and symbol index for other modules. It does not build Image or refresh all in-tree modules. Reusing existing output requires a matching kernel configuration, release and base BTF.
+
 To build all module groups incrementally and refresh the images, run the following command.
 
 ```sh
