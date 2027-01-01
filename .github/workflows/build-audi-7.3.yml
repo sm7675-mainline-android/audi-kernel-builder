@@ -156,14 +156,14 @@ jobs:
             echo 'The build needs 24 GiB free after checkout and host tool setup. Select a runner with more disk space if needed.' >&2
             exit 1
           fi
-          make test
+          make VERSION=7.3 test
           args=("KERNEL_SRC=$PWD/src/kernel" "MSM_SRC=$PWD/src/msm" "VENDOR_SRC=$PWD/src/vendor"
                 "MATERIALS=$PWD/device-materials" "TOOLCHAIN=$AUDI_CLANG_BIN"
                 "RUST_TOOLCHAIN=$AUDI_RUST_BIN")
-          make doctor "${args[@]}"
+          make VERSION=7.3 doctor "${args[@]}"
           jobs=$(nproc)
           if (( jobs > 8 )); then jobs=8; fi
-          make all "${args[@]}" "FORGE_ARGS=--jobs $jobs"
+          make VERSION=7.3 all "${args[@]}" "FORGE_ARGS=--jobs $jobs"
           cd out/current
           sha256sum --check SHA256SUMS.txt
           sha256sum images/{boot,vendor_boot,vendor_dlkm,system_dlkm}.img > SHA256SUMS.txt
@@ -254,7 +254,7 @@ jobs:
             extra_args=("$@")
             local ksu_args=("--profile=$profile" "--output-subdir=$slug" "--artifact-name=$artifact")
             ksu_args+=("${extra_args[@]}")
-            if make kernelsu \
+            if make VERSION=7.3 kernelsu \
               "KERNEL_SRC=$GITHUB_WORKSPACE/src/kernel" \
               "MSM_SRC=$GITHUB_WORKSPACE/src/msm" \
               "VENDOR_SRC=$GITHUB_WORKSPACE/src/vendor" \
