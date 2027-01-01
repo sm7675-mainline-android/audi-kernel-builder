@@ -175,17 +175,17 @@ LKM 源码仓为 `Baka-SU/BakaSU`、`tiann/KernelSU` 与 `SukiSU-Nova/SukiSU-Nov
 | OnePlus vendor 驱动 | `sm7675-mainline-android/android_kernel_modules_and_devicetree_oneplus_sm7675` |
 | 设备材料 | `sm7675-mainline-android/audi-device-materials` |
 
-**Use workflow from** 选择当前构建系统仓库或 fork 中运行工作流的分支。三个源码仓的地址和版本由独立参数控制，可用 `kernel_repository`、`msm_repository`、`vendor_repository` 填入自己的 `owner/repository`，并在对应的 `*_ref` 参数中指定分支、标签或提交。默认使用上表中的公开源码仓和 `oneplus/sm7675-6.18` 分支。发布构建建议填入经过测试的三个完整提交。
+**Use workflow from** 选择当前构建系统仓库或 fork 中运行工作流的分支。6.18 和 7.3 分别使用 `build-audi-6.18.yml` 与 `build-audi-7.3.yml` 工作流。三个源码仓的地址和版本由独立参数控制，可用 `kernel_repository`、`msm_repository`、`vendor_repository` 填入自己的 `owner/repository`，并在对应的 `*_ref` 参数中指定分支、标签或提交。默认使用上表中的公开源码仓，两个工作流分别使用对应的 `oneplus/sm7675-6.18` 与 `oneplus/sm7675-7.3` 分支。发布构建建议填入经过测试的三个完整提交。
 
 工作流检出 `materials_repository` 所选仓库的默认分支。私有材料仓库需设置有只读权限的 `MATERIALS_REPO_TOKEN`。构建器按 `targets/cliffs/materials.lock.toml` 校验材料文件的 SHA-256。
 
 工作流默认直接运行在 GitHub 托管的 `ubuntu-24.04` x64 runner 上，通过 APT 安装宿主依赖，并准备 Android 镜像工具、erofs-utils、pahole、libbpf 和 Rust 工具。使用公开仓库的默认配置即可发起构建，无需配置容器镜像或仓库变量。
 
-工作流从 Google 的 `platform/prebuilts/clang/host/linux-x86` 仓库的 `android17-release` 分支下载 `clang-r584948`，记录来源提交，并将 `src/llvm/clang-r584948/bin` 传给构建器。工具链运行在 x86-64 宿主上，交叉编译的目标为 arm64。构建收据记录工具链二进制的哈希。
+6.18 工作流从 Google 的 `platform/prebuilts/clang/host/linux-x86` 仓库的 `android17-release` 分支下载 `clang-r584948`。7.3 工作流固定检出该仓库的提交 `fa65469748ed5fbc69353a42efb8e20e71d9854c`，使用 `clang-r614150`，并安装带 `rust-src`、`rustfmt` 的 Rust 1.99.0，与本机 7.3 构建工具链一致。两个工作流都会记录工具链来源，并把工具链目录传给构建器。工具链运行在 x86-64 宿主上，交叉编译的目标为 arm64。构建收据记录 LLVM 和 Rust 二进制的哈希。
 
-工作流在检出源码前会清理 GitHub 托管 runner 的磁盘空间。若空间仍不足，可通过 `AUDI_RUNNER` 或 `runner` 参数选择备有 `sudo` 和 `rustup` 的 Ubuntu 24.04 x64 runner，检出源码及安装工具后需至少剩余 24 GiB 空间。工作流依次运行测试、`doctor`、全量构建和四镜像校验。构建成功后自动上传四镜像、相对路径的 SHA-256 清单、构建收据和 ABI/BTF 报告，产物名为 `audi-6.18-four-images`。在已完成运行页面的 **Artifacts** 区域下载即可，无需设置上传变量。
+工作流在检出源码前会清理 GitHub 托管 runner 的磁盘空间。若空间仍不足，可通过 `AUDI_RUNNER` 或 `runner` 参数选择备有 `sudo` 和 `rustup` 的 Ubuntu 24.04 x64 runner，检出源码及安装工具后需至少剩余 24 GiB 空间。工作流依次运行测试、`doctor`、全量构建和四镜像校验。构建成功后自动上传四镜像、相对路径的 SHA-256 清单、构建收据和 ABI/BTF 报告，产物名分别为 `audi-6.18-four-images` 或 `audi-7.3-four-images`。在已完成运行页面的 **Artifacts** 区域下载即可，无需设置上传变量。
 
-手动运行时，`publish_nightly` 默认开启；完成四镜像上传后，会把四镜像和成功构建的 LKM 发布到当前仓库固定的 `nightly` 预发布版本。资产名标注 UTC 日期与运行编号，每次发布成功后清理旧资产；关闭该输入可只保留 Actions artifact。构建失败时，会单独上传编译日志及 `module-failures.json`，产物名为 `audi-6.18-build-logs`。
+手动运行时，`publish_nightly` 默认开启；完成四镜像上传后，6.18 和 7.3 会分别发布到互不干扰的 `nightly-6.18` 与 `nightly-7.3` 预发布版本。每个发布同时提供单独镜像资产，以及包含四个镜像和内部 SHA-256 清单的版本化 `four-images.tar.gz` 合集。资产名标注 UTC 日期与运行编号，每次发布成功后清理旧资产；关闭该输入可只保留 Actions artifact。构建失败时，会按版本单独上传编译日志及 `module-failures.json`。
 
 ## 许可证
 

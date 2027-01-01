@@ -289,7 +289,7 @@ jobs:
       actions: read
       contents: write
     concurrency:
-      group: audi-nightly-release-${{ github.repository }}
+      group: audi-nightly-6.18-release-${{ github.repository }}
       cancel-in-progress: false
     steps:
       - name: Checkout release target
@@ -343,11 +343,19 @@ jobs:
           mapfile -d '' images < <(find release-payload/four-images -type f -path '*/images/*.img' -print0 | sort -z)
           summary=$(find release-payload/kernelsu -type f -name build-summary.txt -print -quit)
           mapfile -d '' modules < <(find release-payload/kernelsu -type f -name '*.ko' -print0 | sort -z)
+          bundle_dir="$RUNNER_TEMP/audi-6.18-four-images"
+          bundle="$asset_dir/audi-6.18-four-images-${release_key}.tar.gz"
+          rm -rf "$bundle_dir"
+          mkdir -p "$bundle_dir"
           ((${#images[@]} == 4))
           for image in "${images[@]}"; do
             name=$(basename "$image")
             cp "$image" "$asset_dir/${name%.img}-${release_key}.img"
+            cp "$image" "$bundle_dir/$name"
           done
+          (cd "$bundle_dir" && sha256sum *.img > SHA256SUMS.txt)
+          tar -C "$bundle_dir" -czf "$bundle" \
+            boot.img vendor_boot.img vendor_dlkm.img system_dlkm.img SHA256SUMS.txt
           for module in "${modules[@]}"; do
             name=$(basename "$module")
             cp "$module" "$asset_dir/${name%.ko}-${release_key}.ko"
@@ -356,24 +364,24 @@ jobs:
             cp "$summary" "$asset_dir/KernelSU-build-summary-${release_key}.txt"
           fi
           (cd "$asset_dir" && find . -maxdepth 1 -type f \
-            \( -name '*.img' -o -name '*.ko' \) -printf '%f\0' \
+            \( -name '*.img' -o -name '*.ko' -o -name '*.tar.gz' \) -printf '%f\0' \
             | sort -z | xargs -0 sha256sum > "SHA256SUMS-${release_key}.txt")
           mapfile -d '' assets < <(find "$asset_dir" -maxdepth 1 -type f -print0 | sort -z)
           ((${#assets[@]} >= 5))
 
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release edit nightly --title "$title" --notes-file "$notes" --prerelease
-            gh release upload nightly "${assets[@]}"
+          if gh release view nightly-6.18 >/dev/null 2>&1; then
+            gh release edit nightly-6.18 --title "$title" --notes-file "$notes" --prerelease
+            gh release upload nightly-6.18 "${assets[@]}"
             while IFS= read -r old_asset; do
               [[ -n "$old_asset" ]] || continue
               keep=false
               for file in "${assets[@]}"; do
                 if [[ "$(basename "$file")" == "$old_asset" ]]; then keep=true; break; fi
               done
-              if [[ "$keep" == false ]]; then gh release delete-asset nightly "$old_asset" --yes; fi
-            done < <(gh release view nightly --json assets --jq '.assets[].name')
+              if [[ "$keep" == false ]]; then gh release delete-asset nightly-6.18 "$old_asset" --yes; fi
+            done < <(gh release view nightly-6.18 --json assets --jq '.assets[].name')
           else
-            gh release create nightly "${assets[@]}" \
+            gh release create nightly-6.18 "${assets[@]}" \
               --target "$GITHUB_SHA" \
               --title "$title" \
               --notes-file "$notes" \
