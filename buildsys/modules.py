@@ -12,8 +12,8 @@ from typing import Any
 
 from .common import PipelineError, ensure_output_path, find_tool, run, sha256_file, write_json
 from .abi import imported_crcs
-from .btf import audit_btf, stale_split_modules
-from .toolchain import module_include_dirs, module_kcflags
+from .btf import audit_btf, base_btf_sha256, stale_split_modules
+from .toolchain import kbuild_compiler_args, module_include_dirs, module_kcflags
 
 
 def _group_id(group: dict[str, Any]) -> str:
@@ -67,6 +67,55 @@ def _stale_module_cache(
         if version != release:
             stale.add(name)
     return stale
+
+
+def _reusable_module_receipt(
+    output: Path,
+    plan: dict[str, Any],
+    kernelrelease: str,
+    current_identity_sha256: str,
+    current_base_btf_sha256: str,
+) -> dict[str, Any] | None:
+    """Return a complete module receipt when every cached artifact is still valid."""
+    receipt_path = output / "modules-receipt.json"
+    plan_path = output / "plan.json"
+    if not receipt_path.is_file() or not plan_path.is_file():
+        return None
+    try:
+        receipt = json.loads(receipt_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if receipt.get("scope") != "all":
+        return None
+    if receipt.get("kernelrelease") != kernelrelease:
+        return None
+    if receipt.get("build_identity_sha256") != current_identity_sha256:
+        return None
+    if receipt.get("base_btf_sha256") != current_base_btf_sha256:
+        return None
+    if receipt.get("plan_sha256") != sha256_file(plan_path):
+        return None
+    expected = {f"{name}.ko" for name in plan.get("modules", {})}
+    hashes = receipt.get("module_sha256")
+    stripped_hashes = receipt.get("stripped_sha256")
+    if not isinstance(hashes, dict) or set(hashes) != expected:
+        return None
+    if not isinstance(stripped_hashes, dict) or set(stripped_hashes) != expected:
+        return None
+    for name in sorted(expected):
+        module = output / "modules" / name
+        stripped = output / "modules-stripped" / name
+        if not module.is_file() or not stripped.is_file():
+            return None
+        if sha256_file(module) != hashes[name]:
+            return None
+        if sha256_file(stripped) != stripped_hashes[name]:
+            return None
+    reused = dict(receipt)
+    reused["rebuilt_modules"] = []
+    reused["reused_modules"] = sorted(name.removesuffix(".ko") for name in expected)
+    reused["reused_cache"] = True
+    return reused
 
 
 def _restore_local_file_times(root: Path, previous: dict[str, tuple[str, int]]) -> None:
@@ -570,6 +619,7 @@ def _external_command(
 
     for name, value in sorted(group.get("make_vars", {}).items()):
         command.append(f"{name}={render(value)}")
+    command.extend(kbuild_compiler_args(env))
     extra_kcflags = [f"-D{config}_MODULE" for config in group.get("configs", [])]
     extra_kcflags.extend(render(value) for value in group.get("kcflags", []))
     if extra_kcflags:
@@ -690,8 +740,10 @@ def _finalize_kernel_modules(
     kernel_env.pop("KBUILD_MODPOST_WARN", None)
     command = [
         "make", "-C", str(kernel_root), f"O={kernel_out}",
-        f"ARCH={env['ARCH']}", "LLVM=1", f"-j{jobs}", "modules",
+        f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env), f"-j{jobs}", "modules",
     ]
+    if kernel_env.get("KBUILD_EXTRA_SYMBOLS"):
+        command.insert(-1, f"KBUILD_EXTRA_SYMBOLS={kernel_env['KBUILD_EXTRA_SYMBOLS']}")
     if targets is None:
         run(command, env=kernel_env, log=log)
         return
@@ -707,11 +759,35 @@ def _finalize_kernel_modules(
                                if line.split()[2] != "vmlinux"))
     kernel_env["KBUILD_EXTRA_SYMBOLS"] = " ".join(
         filter(None, (kernel_env.get("KBUILD_EXTRA_SYMBOLS"), str(symbols))))
-    command[-1:] = targets
+    target_groups: dict[str, list[str]] = {}
+    for target in targets:
+        path = Path(target)
+        target_groups.setdefault(str(path.parent), []).append(path.name)
+    rebuilt = []
     try:
-        run(command, env=kernel_env, log=log)
-        new_records = (kernel_out / "Module.symvers").read_text().splitlines()
-        rebuilt = [line for line in new_records if line.split()[2] in providers]
+        for module_dir, module_names in sorted(target_groups.items()):
+            group_output = kernel_out / module_dir
+            targeted_command = [
+                "make", "-C", str(kernel_root), f"O={kernel_out}",
+                f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env), f"M={module_dir}",
+                f"MO={group_output}",
+            ]
+            if kernel_env.get("KBUILD_EXTRA_SYMBOLS"):
+                targeted_command.append(
+                    f"KBUILD_EXTRA_SYMBOLS={kernel_env['KBUILD_EXTRA_SYMBOLS']}"
+                )
+            targeted_command.extend([f"-j{jobs}", *sorted(module_names)])
+            run(targeted_command, env=kernel_env, log=log)
+            group_symvers = group_output / "Module.symvers"
+            if not group_symvers.is_file():
+                raise PipelineError(f"selected module build did not produce {group_symvers}")
+            for line in group_symvers.read_text().splitlines():
+                fields = line.split()
+                if len(fields) < 4:
+                    raise PipelineError(f"invalid symbol record in {group_symvers}")
+                provider = str(Path(module_dir) / fields[2])
+                if provider in providers:
+                    rebuilt.append("\t".join([*fields[:2], provider, *fields[3:]]))
         merged = {line.split()[1]: line for line in retained + rebuilt}
         ordered_symbols = dict.fromkeys(line.split()[1] for line in old_records + rebuilt)
         saved["Module.symvers"] = "".join(
@@ -767,6 +843,16 @@ def build_modules(
         incremental = True
         if not only_selected and not (output / "modules-receipt.json").is_file():
             raise PipelineError("targeted rebuild requires an existing module receipt")
+    if incremental and selected_modules is None:
+        current_identity = output / "build-identity.json"
+        if current_identity.is_file():
+            reused = _reusable_module_receipt(
+                output, plan, kernelrelease, sha256_file(current_identity),
+                base_btf_sha256(kernel_out / "vmlinux"),
+            )
+            if reused is not None:
+                print("Reusing complete module cache; inputs and artifacts match", flush=True)
+                return reused
     btf_refresh = set()
     if incremental and not only_selected:
         stale = _stale_module_cache(
@@ -984,6 +1070,23 @@ def build_modules(
     active_external = [item for item in external
                        if selected_modules is None
                        or selected_modules.intersection(item["group"]["modules"])]
+    # Kbuild shared helpers are prepared once before external groups start.
+    # Each group has its own MO directory, so independent module groups can
+    # compile concurrently after this preparation step.
+    if (active_external
+            and not (kernel_out / "scripts/basic/fixdep").is_file()
+            and (build_roots["kernel"] / "scripts/basic/fixdep.c").is_file()):
+        try:
+            run(
+                ["make", "-C", str(build_roots["kernel"]), f"O={kernel_out}",
+                 f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env), "scripts_basic"],
+                env=env,
+                log=logs / "modules-prepare.log",
+                display="make modules-prepare[scripts_basic]",
+            )
+        except PipelineError as error:
+            raise PipelineError(f"shared Kbuild helper preparation failed: {error}") from error
+
     def build_index(item: dict[str, Any]) -> str | None:
         command, group_env = _external_command(
             build_roots, kernel_out, item["source"], item["index_out"], item["group"],
@@ -1171,7 +1274,8 @@ def build_modules(
             raise PipelineError(f"{module.name} vermagic does not match {kernelrelease}: {vermagic}")
         destination = stripped_dir / module.name
         if (incremental and destination.is_file()
-                and previous_receipt.get("module_sha256", {}).get(module.name) == sha256_file(module)):
+                and previous_receipt.get("module_sha256", {}).get(module.name) == sha256_file(module)
+                and previous_receipt.get("stripped_sha256", {}).get(module.name) == sha256_file(destination)):
             continue
         shutil.copy2(module, destination)
         run([str(strip), "--strip-debug", str(destination)])
@@ -1191,6 +1295,9 @@ def build_modules(
         "base_btf_sha256": btf_report["base_btf_sha256"],
         "btf_refreshed_modules": sorted(btf_refresh),
         "module_sha256": {path.name: sha256_file(path) for path in built_paths},
+        "stripped_sha256": {
+            path.name: sha256_file(stripped_dir / path.name) for path in built_paths
+        },
         "reused_build_identity_sha256": previous_receipt.get("build_identity_sha256") if incremental else None,
     }
     return receipt

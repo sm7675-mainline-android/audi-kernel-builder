@@ -18,7 +18,10 @@ from .images import (
 from .materials import VENDOR_POLICY, check_materials, system_modules, target_file
 from .dtb import validate_reserved_memory
 from .modules import build_modules, module_vermagic, _group_id, _kernel_module
-from .toolchain import build_environment, configure_kernel, prepare_kernel, resolve_tools, source_state, toolchain_identity
+from .toolchain import (
+    build_environment, configure_kernel, kbuild_compiler_args, prepare_kernel, resolve_tools,
+    rust_toolchain_identity, source_state, toolchain_identity,
+)
 
 
 HERE = Path(__file__).resolve().parents[1]
@@ -31,7 +34,7 @@ DEFAULT_TOOLCHAIN = HERE / "src/llvm/bin"
 def _normalize_args(args: argparse.Namespace) -> None:
     args.target = str(Path(args.target).expanduser().resolve())
     args.out = str(Path(args.out).expanduser().resolve())
-    for name in ("kernel_src", "msm_src", "vendor_src", "compat_src", "toolchain", "tools_dir",
+    for name in ("kernel_src", "msm_src", "vendor_src", "compat_src", "toolchain", "rust_toolchain", "tools_dir",
                  "materials"):
         value = getattr(args, name, None)
         if value:
@@ -53,6 +56,8 @@ def load_context(args: argparse.Namespace) -> tuple[Path, dict[str, Any], dict[s
     output = Path(args.out)
     output.mkdir(parents=True, exist_ok=True)
     paths = [*roots.values(), output, Path(args.toolchain)]
+    if args.rust_toolchain:
+        paths.append(Path(args.rust_toolchain))
     paths.extend(Path(entry.split("=", 1)[1]) for entry in args.extra_src)
     reject_whitespace(paths)
     return target, manifest, roots, output
@@ -67,9 +72,11 @@ def _source_states(roots: dict[str, Path]) -> dict[str, Any]:
 
 
 def _plan(args: argparse.Namespace, target: Path, manifest: dict[str, Any],
-          roots: dict[str, Path], output: Path, *, require_complete: bool) -> dict[str, Any]:
+          roots: dict[str, Path], output: Path, *, require_complete: bool,
+          save: bool = True) -> dict[str, Any]:
     plan = build_plan(target, roots, manifest)
-    write_plan(plan, output / "plan.json")
+    if save:
+        write_plan(plan, output / "plan.json")
     if require_complete and plan["unresolved"]:
         raise PipelineError("unresolved modules: " + ", ".join(plan["unresolved"]))
     if require_complete and plan["ambiguous"]:
@@ -91,13 +98,32 @@ def _toolchain_and_env(args: argparse.Namespace, manifest: dict[str, Any],
         Path(args.tools_dir) if args.tools_dir else None,
         args.avbtool,
     )
-    identity = toolchain_identity(Path(args.toolchain), host_tools)
+    identity = toolchain_identity(Path(args.toolchain), host_tools, args.ccache)
+    identity["rust"] = rust_toolchain_identity(
+        Path(args.rust_toolchain) if args.rust_toolchain else None
+    )
     env = build_environment(
         manifest, roots, Path(args.toolchain),
         Path(args.tools_dir) if args.tools_dir else None,
-        output,
+        output, Path(args.rust_toolchain) if args.rust_toolchain else None,
+        identity.get("ccache", {}).get("path"),
     )
     return identity, env, host_tools
+
+
+def _packaging_context(args: argparse.Namespace, manifest: dict[str, Any],
+                       roots: dict[str, Path], output: Path,
+                       target: Path) -> tuple[dict[str, Any], dict[str, Path]]:
+    if args.allow_mixed_artifacts:
+        host_tools = resolve_tools(
+            Path(args.tools_dir) if args.tools_dir else None,
+            args.avbtool,
+        )
+        return {}, host_tools
+
+    states = _source_states(roots)
+    toolchain, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
+    return _build_identity(target, manifest, states, toolchain, roots), host_tools
 
 
 def _build_identity(target: Path, manifest: dict[str, Any], states: dict[str, Any],
@@ -120,7 +146,11 @@ def _build_identity(target: Path, manifest: dict[str, Any], states: dict[str, An
         })
     return {
         "schema": 1,
-        "target_sha256": sha256_file(target),
+        "target_sha256": _manifest_sha256(manifest),
+        "build_settings_sha256": _manifest_sha256({
+            "arch": manifest["target"].get("arch", "arm64"),
+            "build": manifest.get("build", {}),
+        }),
         "config_sha256": sha256_file(config),
         "pipeline_sha256": pipeline_digest.hexdigest(),
         "source_patches": source_patches,
@@ -131,6 +161,19 @@ def _build_identity(target: Path, manifest: dict[str, Any], states: dict[str, An
         },
         "toolchain": toolchain,
     }
+
+
+def _manifest_sha256(manifest: dict[str, Any]) -> str:
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _module_plan_sha256(plan: dict[str, Any]) -> str:
+    module_plan = dict(plan)
+    for key in ("vendor_boot", "vendor_dlkm"):
+        module_plan[key] = sorted(module_plan.get(key, []))
+    encoded = json.dumps(module_plan, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _check_identity(
@@ -175,6 +218,7 @@ def _require_packaging_identity(
     output: Path, identity: dict[str, Any], target: Path,
     roots: dict[str, Path], manifest: dict[str, Any], *, gki_only: bool = False,
     ignore_kernel_source_state: bool = False,
+    allow_mixed_artifacts: bool = False,
 ) -> None:
     path = output / "build-identity.json"
     if not path.is_file():
@@ -210,7 +254,9 @@ def _require_packaging_identity(
             actual["source_states"] = actual_sources
     hosts_match = all(expected_hosts.get(name) == value
                       for name, value in actual_hosts.items())
-    if actual != expected or actual_tools != expected_tools or not hosts_match:
+    if not allow_mixed_artifacts and (
+        actual != expected or actual_tools != expected_tools or not hosts_match
+    ):
         raise PipelineError("kernel build inputs changed; cannot package existing kernel artifacts")
     if gki_only:
         return
@@ -224,26 +270,48 @@ def _require_packaging_identity(
     except json.JSONDecodeError as error:
         raise PipelineError("invalid module plan or receipt") from error
     current_plan = build_plan(target, roots, manifest)
-    plan_keys = ("groups", "vendor_boot", "vendor_dlkm", "excluded", "unresolved", "ambiguous")
-    if any(previous_plan.get(key) != current_plan.get(key) for key in plan_keys):
-        raise PipelineError("module target changed; existing vendor modules cannot be reused")
+    if _module_plan_sha256(previous_plan) != _module_plan_sha256(current_plan):
+        if not allow_mixed_artifacts:
+            raise PipelineError("module target changed; existing vendor modules cannot be reused")
+        available = {path.stem for path in (output / "modules-stripped").glob("*.ko")}
+        missing = sorted(set(current_plan["modules"]) - available)
+        if missing:
+            raise PipelineError(
+                "mixed artifact packaging is missing current-plan modules: "
+                + ", ".join(missing)
+            )
+    if allow_mixed_artifacts:
+        return
     if receipt.get("plan_sha256") != sha256_file(stored_plan):
         raise PipelineError("module receipt does not match the stored module plan")
+    previous_identity_sha256 = sha256_file(path)
+    recorded_identity = receipt.get("build_identity_sha256")
+    if recorded_identity is not None and recorded_identity != previous_identity_sha256:
+        raise PipelineError("module receipt belongs to a different build identity")
+    previous_receipt_sha256 = sha256_file(module_receipt_path)
+    updated_receipt = dict(receipt)
+    updated_receipt["module_plan_sha256"] = _module_plan_sha256(previous_plan)
     # Image-only target edits and packaging-code updates must not force the
     # expensive external vendor module build to run again.
     new_identity_path = output / "build-identity.json"
     if current != identity:
         write_json(new_identity_path, identity)
-        receipt["build_identity_sha256"] = sha256_file(new_identity_path)
-        write_json(module_receipt_path, receipt)
-        stage_receipt_path = output / "staging-receipt.json"
-        if stage_receipt_path.is_file():
-            stage_receipt = json.loads(stage_receipt_path.read_text())
-            stage_receipt["modules_receipt_sha256"] = sha256_file(module_receipt_path)
+        updated_receipt["build_identity_sha256"] = sha256_file(new_identity_path)
+    if updated_receipt != receipt:
+        write_json(module_receipt_path, updated_receipt)
+    stage_receipt_path = output / "staging-receipt.json"
+    if stage_receipt_path.is_file():
+        stage_receipt = json.loads(stage_receipt_path.read_text())
+        receipt_sha256 = sha256_file(module_receipt_path)
+        if (stage_receipt.get("modules_receipt_sha256") == previous_receipt_sha256
+                and previous_receipt_sha256 != receipt_sha256):
+            stage_receipt["modules_receipt_sha256"] = receipt_sha256
             write_json(stage_receipt_path, stage_receipt)
 
 
-def _verify_modules_receipt(output: Path, plan: dict[str, Any]) -> dict[str, Any]:
+def _verify_modules_receipt(
+    output: Path, plan: dict[str, Any], *, allow_mixed_artifacts: bool = False,
+) -> dict[str, Any]:
     from .btf import base_btf_sha256
     path = output / "modules-receipt.json"
     if not path.is_file():
@@ -252,22 +320,38 @@ def _verify_modules_receipt(output: Path, plan: dict[str, Any]) -> dict[str, Any
         receipt = json.loads(path.read_text())
     except json.JSONDecodeError as error:
         raise PipelineError(f"invalid modules receipt: {path}") from error
-    if receipt.get("plan_sha256") != sha256_file(output / "plan.json"):
-        raise PipelineError("module plan changed since compilation; choose a new --out")
-    if receipt.get("module_count") != len(plan["modules"]):
+    if receipt.get("module_plan_sha256") != _module_plan_sha256(plan):
+        if not allow_mixed_artifacts:
+            raise PipelineError("module build plan changed since compilation; rebuild modules")
+        available = {path.stem for path in (output / "modules-stripped").glob("*.ko")}
+        missing = sorted(set(plan["modules"]) - available)
+        if missing:
+            raise PipelineError(
+                "mixed artifact packaging is missing current-plan modules: "
+                + ", ".join(missing)
+            )
+    if receipt.get("module_count") != len(plan["modules"]) and not allow_mixed_artifacts:
         raise PipelineError("module receipt does not match the current plan")
     release_path = output / "kernelrelease.txt"
     if not release_path.is_file() or receipt.get("kernelrelease") != release_path.read_text().strip():
         raise PipelineError("kernel release does not match the module receipt")
     identity_path = output / "build-identity.json"
-    if receipt.get("build_identity_sha256") != sha256_file(identity_path):
+    if (not allow_mixed_artifacts and
+            receipt.get("build_identity_sha256") != sha256_file(identity_path)):
         raise PipelineError("module receipt belongs to a different build identity")
     if receipt.get("base_btf_sha256") != base_btf_sha256(output / "kernel-out/vmlinux"):
         raise PipelineError("module BTF cache belongs to another vmlinux; run incremental build-modules")
+    hashes = receipt.get("stripped_sha256")
+    if not isinstance(hashes, dict):
+        raise PipelineError("missing stripped module hashes; run build-modules again")
+    for name in plan["modules"]:
+        module = output / "modules-stripped" / f"{name}.ko"
+        if not module.is_file() or hashes.get(module.name) != sha256_file(module):
+            raise PipelineError(f"stripped module differs from receipt: {module.name}")
     return receipt
 
 
-def _write_staging_receipt(output: Path) -> dict[str, Any]:
+def _write_staging_receipt(output: Path, *, mixed: bool = False) -> dict[str, Any]:
     staging = output / "staging"
     receipt = {
         "schema": 1,
@@ -282,6 +366,8 @@ def _write_staging_receipt(output: Path) -> dict[str, Any]:
             for name in ("vendor_boot", "vendor_dlkm")
         },
     }
+    if mixed:
+        receipt["allow_mixed_artifacts"] = True
     write_json(output / "staging-receipt.json", receipt)
     return receipt
 
@@ -315,14 +401,21 @@ def _verify_staging_receipt(output: Path) -> dict[str, Any]:
     return receipt
 
 
-def _stage_identity(target: Path, manifest: dict[str, Any], materials: Path) -> dict[str, Any]:
+def _stage_identity(target: Path, manifest: dict[str, Any], materials: Path,
+                    plan: dict[str, Any]) -> dict[str, Any]:
     from .recovery import recovery_inputs
+    module_cfg = manifest.get("modules", {})
+    policy_names = (
+        module_cfg.get("vendor_boot_softdep", "vendor_boot.softdep"),
+        module_cfg.get("vendor_dlkm_softdep", "vendor_dlkm.softdep"),
+    )
     return {
         **recovery_inputs(target, manifest),
+        "module_load_order": {name: plan[name] for name in ("vendor_boot", "vendor_dlkm")},
         "vendor_boot": check_materials(target, manifest, materials, "vendor_boot"),
         "vendor_dlkm": check_materials(target, manifest, materials, "vendor_dlkm"),
         "module_policy": {name: sha256_file(target_file(target, f"modules/{name}"))
-                          for name in VENDOR_POLICY},
+                          for name in (*VENDOR_POLICY[:2], *policy_names)},
     }
 
 
@@ -379,7 +472,7 @@ def doctor_command(args: argparse.Namespace) -> int:
         plan = _plan(args, target, manifest, roots, output, require_complete=True)
         check_erofs_tool(host_tools["mkfs.erofs"])
         materials = _materials(args)
-        stage_inputs = _stage_identity(target, manifest, materials)
+        stage_inputs = _stage_identity(target, manifest, materials, plan)
         system_inputs = _system_dlkm_inputs(target, manifest, materials)
     result = {
         "target": plan["target"],
@@ -408,7 +501,7 @@ def config_command(args: argparse.Namespace) -> int:
                         allow_reuse=args.reuse_output)
         kernel_out = configure_kernel(args, manifest, roots, output, env)
         run(["make", "-C", str(roots["kernel"]), f"O={kernel_out}",
-             f"ARCH={env['ARCH']}", "LLVM=1", "savedefconfig"],
+             f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env), "savedefconfig"],
             env=env, log=output / "logs/kernel-savedefconfig.log")
         print(f"config={kernel_out / '.config'}")
         print(f"defconfig={kernel_out / 'defconfig'}")
@@ -451,9 +544,11 @@ def modules_command(args: argparse.Namespace) -> int:
         else:
             kernel_out, release = prepare_kernel(args, manifest, roots, output, env)
         receipt = build_modules(args, manifest, roots, plan, output, kernel_out, release, env,
-                                selected_modules=selected, incremental=args.incremental,
+                                selected_modules=selected,
+                                incremental=args.incremental or args.reuse_output,
                                 only_selected=args.only_selected)
         receipt["plan_sha256"] = sha256_file(output / "plan.json")
+        receipt["module_plan_sha256"] = _module_plan_sha256(plan)
         receipt["build_identity_sha256"] = sha256_file(output / "build-identity.json")
         receipt_name = "selected-modules-receipt.json" if args.only_selected else "modules-receipt.json"
         write_json(output / receipt_name, receipt)
@@ -518,9 +613,12 @@ def reuse_staged_modules_command(args: argparse.Namespace) -> int:
         if non_kernel:
             raise PipelineError("cannot reuse staging; missing external modules: "
                                 + ", ".join(sorted(non_kernel)))
-        candidates = [available[name] if name in available
-                      else _kernel_module(kernel_out, plan["modules"][name], name)
-                      for name in sorted(expected)]
+        candidates = []
+        for name in sorted(expected):
+            if plan["modules"][name]["root"] == "kernel":
+                candidates.append(_kernel_module(kernel_out, plan["modules"][name], name))
+            else:
+                candidates.append(available[name])
         btf_report = audit_btf(kernel_out / "vmlinux", candidates)
         stale = stale_split_modules(candidates, old_receipt.get("base_btf_sha256"),
                                     btf_report["base_btf_sha256"])
@@ -540,7 +638,7 @@ def reuse_staged_modules_command(args: argparse.Namespace) -> int:
         for name in sorted(expected):
             source = available.get(name)
             source_kind = "staging"
-            if source is None:
+            if plan["modules"][name]["root"] == "kernel":
                 source = _kernel_module(kernel_out, plan["modules"][name], name)
                 source_kind = "kernel-out"
             vermagic = module_vermagic(source, modinfo, readelf)
@@ -561,10 +659,13 @@ def reuse_staged_modules_command(args: argparse.Namespace) -> int:
             "vendor_dlkm_count": len(plan["vendor_dlkm"]),
             "external_groups": current_external_groups,
             "plan_sha256": sha256_file(output / "plan.json"),
+            "module_plan_sha256": _module_plan_sha256(plan),
             "build_identity_sha256": sha256_file(output / "build-identity.json"),
             "reused_artifacts": reused,
             "base_btf_sha256": btf_report["base_btf_sha256"],
             "module_sha256": {name + ".ko": item["sha256"] for name, item in reused.items()},
+            "stripped_sha256": {f"{name}.ko": sha256_file(stripped_dir / f"{name}.ko")
+                                for name in expected},
         }
         write_json(old_receipt_path, receipt)
         print(json.dumps({
@@ -596,25 +697,28 @@ def check_group_command(args: argparse.Namespace) -> int:
 def stage_command(args: argparse.Namespace) -> int:
     target, manifest, roots, output = load_context(args)
     with output_lock(output):
-        states = _source_states(roots)
-        toolchain, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
+        identity, host_tools = _packaging_context(args, manifest, roots, output, target)
         _require_packaging_identity(
-            output, _build_identity(target, manifest, states, toolchain, roots), target, roots, manifest,
+            output, identity, target, roots, manifest,
+            allow_mixed_artifacts=args.allow_mixed_artifacts,
         )
-        plan = _plan(args, target, manifest, roots, output, require_complete=True)
-        _verify_modules_receipt(output, plan)
+        plan = _plan(args, target, manifest, roots, output, require_complete=True, save=False)
+        _verify_modules_receipt(output, plan, allow_mixed_artifacts=args.allow_mixed_artifacts)
         release_file = output / "kernelrelease.txt"
         if not (output / "modules-stripped").is_dir():
             raise PipelineError("modules-stripped is missing; run build-modules first")
         materials = _materials(args)
-        stage_identity = _stage_identity(target, manifest, materials)
-        _check_stage_identity(output, stage_identity, allow_reuse=args.reuse_output)
+        stage_identity = _stage_identity(target, manifest, materials, plan)
+        _check_stage_identity(
+            output, stage_identity,
+            allow_reuse=args.reuse_output or args.allow_mixed_artifacts,
+        )
         stage_images(
             manifest, plan, output, materials, target.parent / "modules", release_file.read_text().strip(),
             host_tools,
             recovery_modules=stage_identity.get("recovery_modules"),
         )
-        _write_staging_receipt(output)
+        _write_staging_receipt(output, mixed=args.allow_mixed_artifacts)
         print(f"staging={output / 'staging'}")
     return 0
 
@@ -622,13 +726,13 @@ def stage_command(args: argparse.Namespace) -> int:
 def image_command(args: argparse.Namespace) -> int:
     target, manifest, roots, output = load_context(args)
     with output_lock(output):
-        states = _source_states(roots)
-        toolchain, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
+        identity, host_tools = _packaging_context(args, manifest, roots, output, target)
         _require_packaging_identity(
-            output, _build_identity(target, manifest, states, toolchain, roots), target, roots, manifest,
+            output, identity, target, roots, manifest,
+            allow_mixed_artifacts=args.allow_mixed_artifacts,
         )
-        plan = _plan(args, target, manifest, roots, output, require_complete=True)
-        _verify_modules_receipt(output, plan)
+        plan = _plan(args, target, manifest, roots, output, require_complete=True, save=False)
+        _verify_modules_receipt(output, plan, allow_mixed_artifacts=args.allow_mixed_artifacts)
         staging = output / "staging"
         if not (staging / "vendor_boot").is_dir() or not (staging / "vendor_dlkm").is_dir():
             raise PipelineError("staging directories are missing; run stage first")
@@ -636,32 +740,38 @@ def image_command(args: argparse.Namespace) -> int:
         if not stage_identity_path.is_file():
             raise PipelineError("stage input receipt is missing; run stage first")
         materials = _materials(args)
-        current_stage_identity = _stage_identity(target, manifest, materials)
+        current_stage_identity = _stage_identity(target, manifest, materials, plan)
         try:
             stored_stage_identity = json.loads(stage_identity_path.read_text())
         except json.JSONDecodeError as error:
             raise PipelineError(f"invalid stage input receipt: {stage_identity_path}") from error
         if stored_stage_identity != current_stage_identity:
             raise PipelineError("stage inputs changed; run stage with --reuse-output")
-        _verify_staging_receipt(output)
+        staged = _verify_staging_receipt(output)
+        if staged.get("allow_mixed_artifacts") and not args.allow_mixed_artifacts:
+            raise PipelineError("mixed staging requires --allow-mixed-artifacts or a new stage")
         images = build_images(materials, manifest, output, {
             "vendor_boot": staging / "vendor_boot",
             "vendor_dlkm": staging / "vendor_dlkm",
         }, host_tools, args.partition)
         for name, path in images.items():
             extra = _vendor_boot_receipt(output) if name == "vendor_boot" else {}
-            _record_images(output, name, path, {**extra, "stage_inputs": current_stage_identity})
+            _record_images(output, name, path, {**extra, "stage_inputs": current_stage_identity},
+                           mixed=args.allow_mixed_artifacts)
         receipt = json.loads((output / "images-receipt.json").read_text())
         print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0
 
 
-def _record_images(output: Path, name: str, path: Path, extra: dict[str, Any]) -> None:
+def _record_images(output: Path, name: str, path: Path, extra: dict[str, Any], *,
+                   mixed: bool = False) -> None:
     receipt_path = output / "images-receipt.json"
     receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
     from .common import sha256_file
 
     receipt[name] = {"path": str(path), "sha256": sha256_file(path), **extra}
+    if mixed:
+        receipt[name]["allow_mixed_artifacts"] = True
     write_json(receipt_path, receipt)
     build_receipt_path = output / "build-receipt.json"
     if build_receipt_path.is_file():
@@ -707,15 +817,15 @@ def _require_kernel_receipt(output: Path) -> tuple[Path, str]:
 def boot_image_command(args: argparse.Namespace) -> int:
     target, manifest, roots, output = load_context(args)
     with output_lock(output):
-        states = _source_states(roots)
-        toolchain, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
+        identity, host_tools = _packaging_context(args, manifest, roots, output, target)
         _require_packaging_identity(
-            output, _build_identity(target, manifest, states, toolchain, roots), target, roots, manifest,
-            gki_only=True,
+            output, identity, target, roots, manifest,
+            gki_only=True, allow_mixed_artifacts=args.allow_mixed_artifacts,
         )
         kernel, release = _require_kernel_receipt(output)
         image = build_boot_image(args, manifest, output, host_tools)
-        _record_images(output, "boot", image, _boot_receipt(args, manifest, kernel, release))
+        _record_images(output, "boot", image, _boot_receipt(args, manifest, kernel, release),
+                       mixed=args.allow_mixed_artifacts)
         print(f"boot={image} sha256={sha256_file(image)}")
     return 0
 
@@ -723,11 +833,10 @@ def boot_image_command(args: argparse.Namespace) -> int:
 def system_dlkm_command(args: argparse.Namespace) -> int:
     target, manifest, roots, output = load_context(args)
     with output_lock(output):
-        states = _source_states(roots)
-        toolchain, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
+        identity, host_tools = _packaging_context(args, manifest, roots, output, target)
         _require_packaging_identity(
-            output, _build_identity(target, manifest, states, toolchain, roots), target, roots, manifest,
-            gki_only=True,
+            output, identity, target, roots, manifest,
+            gki_only=True, allow_mixed_artifacts=args.allow_mixed_artifacts,
         )
         _, release = _require_kernel_receipt(output)
         materials = _materials(args)
@@ -737,7 +846,7 @@ def system_dlkm_command(args: argparse.Namespace) -> int:
         )
         _record_images(output, "system_dlkm", image, {
             **inputs, "kernelrelease": release,
-        })
+        }, mixed=args.allow_mixed_artifacts)
         print(f"system_dlkm={image} sha256={sha256_file(image)}")
     return 0
 
@@ -754,8 +863,14 @@ def _boot_receipt(args: argparse.Namespace, manifest: dict[str, Any],
 def verify_command(args: argparse.Namespace) -> int:
     target, manifest, roots, output = load_context(args)
     with output_lock(output):
-        _, _, host_tools = _toolchain_and_env(args, manifest, roots, output)
-        host_tools["llvm-nm"] = Path(args.toolchain).resolve() / "llvm-nm"
+        host_tools = resolve_tools(
+            Path(args.tools_dir) if args.tools_dir else None,
+            args.avbtool,
+        )
+        llvm_nm = Path(args.toolchain).expanduser().resolve() / "llvm-nm"
+        if not llvm_nm.is_file() or not os.access(llvm_nm, os.X_OK):
+            raise PipelineError(f"LLVM symbol reader is missing or not executable: {llvm_nm}")
+        host_tools["llvm-nm"] = llvm_nm
         materials = None
         if args.materials:
             materials = _materials(args)
@@ -773,16 +888,18 @@ def all_command(args: argparse.Namespace) -> int:
         toolchain, env, host_tools = _toolchain_and_env(args, manifest, roots, output)
         check_erofs_tool(host_tools["mkfs.erofs"])
         materials = _materials(args)
-        stage_identity = _stage_identity(target, manifest, materials)
+        plan = _plan(args, target, manifest, roots, output, require_complete=True, save=False)
+        stage_identity = _stage_identity(target, manifest, materials, plan)
         system_inputs = _system_dlkm_inputs(target, manifest, materials)
         _check_stage_identity(output, stage_identity, allow_reuse=args.reuse_output)
         _check_identity(output, _build_identity(target, manifest, states, toolchain, roots),
                         allow_reuse=args.reuse_output)
-        plan = _plan(args, target, manifest, roots, output, require_complete=True)
+        write_plan(plan, output / "plan.json")
         kernel_out, release = prepare_kernel(args, manifest, roots, output, env)
         modules = build_modules(args, manifest, roots, plan, output, kernel_out, release, env,
-                                incremental=args.incremental)
+                                incremental=args.incremental or args.reuse_output)
         modules["plan_sha256"] = sha256_file(output / "plan.json")
+        modules["module_plan_sha256"] = _module_plan_sha256(plan)
         modules["build_identity_sha256"] = sha256_file(output / "build-identity.json")
         write_json(output / "modules-receipt.json", modules)
         write_json(output / "kernel-receipt.json", {
@@ -817,7 +934,7 @@ def all_command(args: argparse.Namespace) -> int:
             "kernelrelease": release,
             "source_states": states,
             "toolchain": toolchain,
-            "target_sha256": sha256_file(target),
+            "target_sha256": _manifest_sha256(manifest),
             "config_sha256": sha256_file(kernel_config_path(target, manifest, roots)),
             "plan_sha256": sha256_file(output / "plan.json"),
             "stage_inputs": stage_identity,
@@ -838,6 +955,10 @@ def add_common(parser: argparse.ArgumentParser, *, inherited: bool = False) -> N
     parser.add_argument("--vendor-src", default=default or str(DEFAULT_VENDOR))
     parser.add_argument("--compat-src", default=default, help="defaults to oneplus-6.18-compat in the selected MSM tree")
     parser.add_argument("--toolchain", default=default or str(DEFAULT_TOOLCHAIN))
+    parser.add_argument("--rust-toolchain", default=default,
+                        help="directory containing rustc, rustdoc and rustfmt for Rust kernel builds")
+    parser.add_argument("--ccache", default=default,
+                        help="optional ccache executable name or path for kernel and module builds")
     parser.add_argument("--tools-dir", default=default)
     parser.add_argument(
         "--extra-src", action="append", default=[] if not inherited else argparse.SUPPRESS,
@@ -851,7 +972,7 @@ def add_common(parser: argparse.ArgumentParser, *, inherited: bool = False) -> N
                         help="maximum concurrent external module groups")
     parser.add_argument(
         "--reuse-output", action="store_true", default=default,
-        help="reuse an existing output directory after input changes; stale receipts remain invalid",
+        help="reuse an existing output directory and cached modules when inputs and artifacts match",
     )
     parser.add_argument("--avbtool", default=default or "avbtool")
 
@@ -869,6 +990,11 @@ def parser() -> argparse.ArgumentParser:
     sub.choices["image"].add_argument(
         "--partition", choices=("vendor_boot", "vendor_dlkm", "all"), default="all"
     )
+    for name in ("stage", "image", "boot", "system-dlkm"):
+        sub.choices[name].add_argument(
+            "--allow-mixed-artifacts", action="store_true",
+            help="package existing outputs despite changed source or toolchain identity; artifact receipts and image validation still apply",
+        )
     sub.choices["boot"].add_argument("--boot-cmdline", default=None)
     sub.choices["all"].add_argument("--boot-cmdline", default=None)
     sub.choices["all"].add_argument("--incremental", action="store_true",
@@ -881,7 +1007,9 @@ def parser() -> argparse.ArgumentParser:
         help="build against existing kernel-out artifacts when only kernel source identity differs",
     )
     sub.choices["kernelsu"].add_argument("--output-subdir")
-    sub.choices["kernelsu"].add_argument("--artifact-name")
+    sub.choices["kernelsu"].add_argument(
+        "--artifact-name", help="override the .ko filename selected from the verified kernel release",
+    )
     sub.choices["kernelsu"].add_argument(
         "--profile", choices=("bakasu", "generic"), default="bakasu",
     )

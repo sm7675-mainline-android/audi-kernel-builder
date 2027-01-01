@@ -9,7 +9,21 @@ from typing import Any
 from .abi import audit_modules
 from .btf import audit_btf
 from .common import PipelineError, output_lock, reject_whitespace, run, sha256_file, write_json
-from .toolchain import source_state
+from .toolchain import kbuild_compiler_args, source_state
+
+
+def _artifact_name(release: str, override: str | None) -> str:
+    if override is None:
+        version = re.match(r"(6\.18|7\.3)(?:[.\-+]|$)", release)
+        if not version:
+            raise PipelineError(f"No default KernelSU artifact for {release!r}; specify --artifact-name")
+        override = {
+            "6.18": "android17-6.18_kernelsu.ko",
+            "7.3": "android18-7.3_kernelsu.ko",
+        }[version.group(1)]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ko", override):
+        raise PipelineError("--artifact-name must be a simple .ko filename")
+    return override
 
 
 def build_kernelsu(args: Any) -> int:
@@ -24,12 +38,9 @@ def build_kernelsu(args: Any) -> int:
     if not (source / "kernel/Kbuild").is_file():
         raise PipelineError("--kernelsu-src must point to a KernelSU repository")
     output_subdir = getattr(args, "output_subdir", None)
-    artifact_name = getattr(args, "artifact_name", None) or "android17-6.18_kernelsu.ko"
     profile = getattr(args, "profile", "bakasu")
     if output_subdir and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", output_subdir):
         raise PipelineError("--output-subdir must be a simple directory name")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ko", artifact_name):
-        raise PipelineError("--artifact-name must be a simple .ko filename")
     if profile not in {"bakasu", "generic"}:
         raise PipelineError("--profile must be bakasu or generic")
     allow_kernel_source_mismatch = getattr(args, "allow_kernel_source_mismatch", False)
@@ -42,6 +53,7 @@ def build_kernelsu(args: Any) -> int:
             ignore_kernel_source_state=allow_kernel_source_mismatch,
         )
         image, release = _require_kernel_receipt(output)
+        artifact_name = _artifact_name(release, getattr(args, "artifact_name", None))
         kernel_out = output / "kernel-out"
         kernel_receipt = json.loads((output / "kernel-receipt.json").read_text())
         if sha256_file(kernel_out / "Module.symvers") != kernel_receipt["module_symvers_sha256"]:
@@ -78,6 +90,7 @@ def build_kernelsu(args: Any) -> int:
         env["KBUILD_MODPOST_WARN"] = "1"
         command = [
             "make", "-C", str(kernel_out), f"M={source / 'kernel'}", f"MO={objects}",
+            *kbuild_compiler_args(env),
             f"-j{args.jobs or manifest['build'].get('jobs', 8)}",
             *(f"{name}={value}" for name, value in variables.items()), "modules",
         ]

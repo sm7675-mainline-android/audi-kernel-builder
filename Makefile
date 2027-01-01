@@ -1,20 +1,31 @@
 PYTHON ?= python3
 FORGE := $(CURDIR)/forge.py
 .DEFAULT_GOAL := test
+VERSION ?= 6.18
 -include local.mk
-TARGET ?= $(CURDIR)/targets/cliffs/sm7675.toml
+SUPPORTED_VERSIONS := 6.18 7.3
+ifeq ($(filter $(SUPPORTED_VERSIONS),$(VERSION)),)
+$(error Unsupported VERSION '$(VERSION)'; choose one of $(SUPPORTED_VERSIONS))
+endif
+ifneq ($(words $(VERSION)),1)
+$(error Select exactly one VERSION)
+endif
+include $(CURDIR)/versions/$(VERSION).mk
 OUT ?= $(CURDIR)/out/current
 KERNEL_SRC ?= $(CURDIR)/src/kernel
 MSM_SRC ?= $(CURDIR)/src/msm
 VENDOR_SRC ?= $(CURDIR)/src/vendor
-COMPAT_SRC ?= $(MSM_SRC)/oneplus-6.18-compat
+COMPAT_SRC ?= $(MSM_SRC)/oneplus-$(VERSION)-compat
 TOOLCHAIN ?= $(CURDIR)/src/llvm/bin
-TOOLS_DIR ?=
 MATERIALS ?= $(CURDIR)/device-materials
+RUST_TOOLCHAIN ?=
+CCACHE ?=
+TOOLS_DIR ?=
 RECOVERY_BASE ?=
 MAGISKBOOT ?=
 BOOT_CMDLINE ?=
 PARTITION ?= all
+ALLOW_MIXED_ARTIFACTS ?= 0
 GROUP_ID ?=
 MODULE_JOBS ?=
 MODULES ?=
@@ -28,6 +39,12 @@ BASE_ARGS = --target "$(TARGET)" --out "$(OUT)" \
 	--kernel-src "$(KERNEL_SRC)" --msm-src "$(MSM_SRC)" \
 	--vendor-src "$(VENDOR_SRC)" --compat-src "$(COMPAT_SRC)" \
 	--toolchain "$(TOOLCHAIN)"
+ifneq ($(RUST_TOOLCHAIN),)
+BASE_ARGS += --rust-toolchain "$(RUST_TOOLCHAIN)"
+endif
+ifneq ($(CCACHE),)
+BASE_ARGS += --ccache "$(CCACHE)"
+endif
 ifneq ($(TOOLS_DIR),)
 BASE_ARGS += --tools-dir "$(TOOLS_DIR)"
 endif
@@ -40,8 +57,16 @@ endif
 ifneq ($(BOOT_CMDLINE),)
 BOOT_ARGS += --boot-cmdline "$(BOOT_CMDLINE)"
 endif
+ifeq ($(ALLOW_MIXED_ARTIFACTS),1)
+PACKAGING_ARGS += --allow-mixed-artifacts
+endif
 
-.PHONY: test doctor plan config kernel build-modules kernelsu check-group stage image boot system-dlkm recovery verify all
+.PHONY: test doctor plan config kernel build-modules kernelsu check-group stage image boot system-dlkm recovery verify all print-config
+
+print-config:
+	@printf 'VERSION=%s\nTARGET=%s\nOUT=%s\nKERNEL_SRC=%s\nMSM_SRC=%s\nVENDOR_SRC=%s\nCOMPAT_SRC=%s\nTOOLCHAIN=%s\nRUST_TOOLCHAIN=%s\nCCACHE=%s\nMATERIALS=%s\n' \
+		"$(VERSION)" "$(TARGET)" "$(OUT)" "$(KERNEL_SRC)" "$(MSM_SRC)" \
+		"$(VENDOR_SRC)" "$(COMPAT_SRC)" "$(TOOLCHAIN)" "$(RUST_TOOLCHAIN)" "$(CCACHE)" "$(MATERIALS)"
 
 test:
 	$(PYTHON) -m py_compile forge.py buildsys/*.py
@@ -70,16 +95,16 @@ check-group:
 	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) check-group --group-id "$(GROUP_ID)"
 
 stage:
-	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) stage
+	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) stage $(PACKAGING_ARGS)
 
 image:
-	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) image --partition $(PARTITION)
+	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) image --partition $(PARTITION) $(PACKAGING_ARGS)
 
 boot:
-	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) boot $(BOOT_ARGS)
+	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) boot $(BOOT_ARGS) $(PACKAGING_ARGS)
 
 system-dlkm:
-	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) system-dlkm
+	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) system-dlkm $(PACKAGING_ARGS)
 
 recovery:
 	$(PYTHON) $(FORGE) $(BASE_ARGS) $(FORGE_ARGS) recovery --recovery-base "$(RECOVERY_BASE)" $(if $(MAGISKBOOT),--magiskboot "$(MAGISKBOOT)",)

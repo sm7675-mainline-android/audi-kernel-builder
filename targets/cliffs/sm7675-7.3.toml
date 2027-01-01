@@ -1,0 +1,180 @@
+extends = "sm7675.toml"
+
+[target]
+name = "oneplus-ace-3v-sm7675-7.3"
+
+[build]
+module_parallelism = 2
+
+[modules]
+vendor_boot_list = "modules/vendor_boot-7.3.list"
+vendor_dlkm_list = "modules/vendor_dlkm-7.3.list"
+vendor_boot_softdep = "vendor_boot-7.3.softdep"
+vendor_dlkm_softdep = "vendor_dlkm-7.3.softdep"
+vendor_boot_prepend = [
+  "qcom_rpmh",
+  "qcom_smem",
+  "spmi-pmic-arb",
+  "qcom-spmi-pmic",
+  "pinctrl-spmi-gpio",
+  "pinctrl-spmi-mpp",
+  "pm8941-pwrkey",
+  "clk-rpmh",
+  "rpmh-regulator",
+  "crm",
+  "clk-qcom",
+  "gcc-cliffs",
+  "camcc-cliffs",
+  "dispcc-pineapple",
+  "tcsrcc-pineapple",
+  "qcom-phy-lib",
+  "qcom_tzmem",
+  "qcom_pas",
+  "qcom-scm",
+  "qcom_ice",
+  "socinfo",
+  "icc-bcm-voter",
+  "icc-rpmh",
+  "qnoc-qos",
+  "qnoc-cliffs",
+  "device_info",
+  "arm_smmu",
+  "phy-qcom-ufs",
+  "phy-qcom-ufs-qmp-v4",
+  "phy-qcom-ufs-qmp-v4-pineapple",
+  "ufs_qcom",
+  "repeater",
+  "repeater-qti-pmic-eusb2",
+  "phy-generic",
+  "phy-msm-snps-eusb2",
+  "phy-msm-ssusb-qmp",
+  "eud",
+  "dwc3-msm",
+  "ucsi_glink",
+  "usb_f_gsi",
+]
+vendor_boot_extra = ["qcom_pas", "hwmon"]
+exclude = [
+  "coresight",
+  "coresight-csr",
+  "coresight-cti",
+  "coresight-dummy",
+  "coresight-funnel",
+  "coresight-hwevent",
+  "coresight-remote-etm",
+  "coresight-replicator",
+  "coresight-stm",
+  "coresight-tgu",
+  "coresight-tmc",
+  "coresight-tmc-sec",
+  "coresight-tpda",
+  "coresight-tpdm",
+  "coresight-trace-noc",
+  "oplus_wireless_pen",
+  "pwrseq-core",
+]
+
+[images.system_dlkm]
+kmi = "android18-7.3"
+modules_list = "modules/system_dlkm-7.3.list"
+
+[images.boot]
+cmdline = "loglevel=8 ignore_loglevel oops=panic panic=10 reboot=warm,panic_warm panic_console_replay=0 ftrace_dump_on_oops=0 log_buf_len=2M softlockup_panic=1 nmi_watchdog=panic,1 irqchip.gicv3_pseudo_nmi=1 watchdog_thresh=5 pstore.compress=none fw_devlink.sync_state=timeout spl.enable=1 spl.fb=1 spl.halt=0 spl.bootdump=0 splashlog.mods=1 spl.reboot_on_oops=1 spl.reboot_log=1 spl.reboot_trace=1 spl.deadline=0 spl.deadline_panic=0"
+
+[images.dtb_reservations]
+standard_dt_ramoops = true
+cvp_icc_paths = true
+vidc_fastmap = true
+disable_dt_ramoops = false
+remove_bootargs = ["disable_dma32=on"]
+ramoops_record_size = "0x0"
+ramoops_console_size = "0x200000"
+ramoops_ftrace_size = "0x0"
+ramoops_pmsg_size = "0x0"
+ramoops_mem_type = 1
+ramoops_ecc_size = "0x0"
+ramoops_max_reason = 4
+
+[images.dtb_reservations.ramoops_window]
+address = "0x86000000"
+size = "0x240000"
+
+[images.vendor_boot]
+recovery_modules_list = "modules/vendor_boot_recovery-7.3.list"
+recovery_modules_extra = ["qcom_pas", "qcom_smem", "hwmon"]
+vendor_cmdline = "sysctl.kernel.firmware_config.force_sysfs_fallback=1 bootconfig msm_drm.dsi_display0=qcom,mdss_dsi_panel_AA553_P_7_A0001_dsc_cmd:config0"
+
+[resolve.overrides]
+"spmi-pmic-arb" = { root = "msm", path = "drivers/spmi", config = "CONFIG_SPMI_MSM_PMIC_ARB" }
+mpam = { root = "msm", path = "drivers/soc/qcom/dcvs", config = "CONFIG_QTI_MPAM" }
+"icc-bcm-voter" = { root = "msm", path = "drivers/interconnect/qcom", config = "CONFIG_INTERCONNECT_QCOM_BCM_VOTER" }
+"icc-rpmh" = { root = "msm", path = "drivers/interconnect/qcom", config = "CONFIG_INTERCONNECT_QCOM_RPMH" }
+"llcc-qcom" = { root = "msm", path = "drivers/soc/qcom", config = "CONFIG_QCOM_LLCC", kcflags = ["-include {root:msm}/include/linux/soc/qcom/llcc-qcom.h"] }
+"ucsi_glink" = { root = "msm", path = "drivers/usb/typec/ucsi", config = "CONFIG_UCSI_QTI_GLINK", kcflags = ["-DCONFIG_LEGACY_PMIC_GLINK_API", "-include {root:compat}/pmic_glink_legacy.h"] }
+"qti_battery_charger" = { root = "msm", path = "drivers/power/supply", config = "CONFIG_QTI_BATTERY_CHARGER", kcflags = ["-DCONFIG_LEGACY_PMIC_GLINK_API", "-include {root:compat}/pmic_glink_legacy.h"] }
+
+[resolve.path_overrides."msm:drivers/rpmsg"]
+kcflags = ["-DCONFIG_RPMSG_QCOM_GLINK_SMEM_MODULE=1"]
+
+[resolve.path_overrides."msm:drivers/remoteproc"]
+kcflags = [
+  "-DCONFIG_RPMSG_QCOM_GLINK_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SMEM_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SPSS_MODULE=1",
+  "-DCONFIG_RPROC_SSR_NOTIF_TIMEOUT=20000",
+]
+
+[resolve.path_overrides."msm:drivers/soc/qcom"]
+kcflags = [
+  "-DCONFIG_LEGACY_PMIC_GLINK_API",
+  "-DCONFIG_QCOM_WATCHDOG_BARK_TIME=20000",
+  "-DCONFIG_QCOM_WATCHDOG_PET_TIME=9360",
+  "-DCONFIG_MINIDUMP_MAX_ENTRIES=200",
+  "-DCONFIG_QCOM_MINIDUMP",
+  "-DCONFIG_QCOM_MINIDUMP_PANIC_DUMP",
+  "-DCONFIG_QCOM_MINIDUMP_PANIC_CPU_CONTEXT",
+  "-DCONFIG_QCOM_MINIDUMP_PSTORE",
+  "-DCONFIG_QCOM_DYN_MINIDUMP_STACK",
+  "-DCONFIG_QCOM_DEBUG_SYMBOL_MODULE=1",
+  "-include {root:compat}/pmic_glink_legacy.h",
+  "-DCONFIG_RPMSG_QCOM_GLINK_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SMEM_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SPSS_MODULE=1",
+]
+
+[resolve.path_overrides."msm:drivers/soc/qcom/memshare"]
+kcflags = [
+  "-DCONFIG_RPMSG_QCOM_GLINK_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SMEM_MODULE=1",
+  "-DCONFIG_RPMSG_QCOM_GLINK_SPSS_MODULE=1",
+]
+
+[resolve.path_overrides."msm:drivers/soc/qcom/dcvs"]
+kcflags = ["-include {root:compat}/rpmh_legacy_compat.h"]
+
+[resolve.path_overrides."vendor:qcom/opensource/audio-kernel/asoc/codecs"]
+kcflags = [
+  "-DCONFIG_AUDIO_PRM=1",
+  "-DCONFIG_SND_SOC_WCD_MBHC_ADC=1",
+  "-DCONFIG_MSM_CDC_PINCTRL=1",
+  "-DCONFIG_WCD9XXX_CODEC_CORE=1",
+  "-DCONFIG_SND_SOC_WCD9XXX_V2=1",
+  "-DCONFIG_SND_SOC_WCD938X=1",
+  "-DCONFIG_SND_SOC_SWR_DMIC=1",
+]
+
+[resolve.path_overrides."vendor:qcom/opensource/graphics-kernel"]
+kcflags = ["-DCONFIG_QCOM_SECURE_BUFFER_MODULE=1", "-I{root:kernel}/drivers/devfreq", "-I{root:msm}/include/linux/soc/qcom"]
+
+[resolve.path_overrides."vendor:qcom/opensource/camera-kernel"]
+kcflags = ["-DCONFIG_QCOM_CRM_MODULE=1", "-DCONFIG_LEDS_QTI_FLASH_MODULE=1", "-include {root:compat}/v4l2_subdev_name_compat.h", "-include {root:compat}/camera_legacy_gpio.h", "-include {root:compat}/rpmh_legacy_compat.h", "-include {root:msm}/include/linux/clk/qcom.h", "-include {root:msm}/include/linux/soc/qcom/llcc-qcom.h"]
+
+[resolve.path_overrides."vendor:qcom/opensource/mmrm-driver/driver"]
+kcflags = ["-include {root:msm}/include/linux/clk/qcom.h"]
+
+[resolve.path_overrides."vendor:qcom/opensource/wlan/qcacld-3.0"]
+kcflags = ["-DWLAN_NO_SKB_KABI_RESERVED2", "-DCONFIG_IPA3=1", "-DCONFIG_QCOM_IOMMU_UTIL_MODULE=1", "-DENABLE_SMMU_S1_TRANSLATION"]
+make_vars = { CONFIG_ENABLE_SMMU_S1_TRANSLATION = "y" }
+
+[resolve.path_overrides."vendor:qcom/opensource/display-drivers/msm"]
+kcflags = ["-DCONFIG_QCOM_PANEL_EVENT_NOTIFIER_MODULE", "-DCONFIG_GH_MSGQ_MODULE", "-DCONFIG_GH_MEM_NOTIFIER_MODULE", "-DCONFIG_GH_RM_DRV_MODULE", "-DCONFIG_GH_IRQ_LEND_MODULE", "-include {root:kernel}/include/drm/drm_print.h", "-include {root:compat}/rpmh_legacy_compat.h", "-include {root:msm}/include/linux/soc/qcom/llcc-qcom.h"]

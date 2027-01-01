@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import kernel_config_path, read_config
-from .common import PipelineError, find_tool, run, sha256_file, tree_digest
+from .common import PipelineError, find_tool, reject_whitespace, run, sha256_file, tree_digest
 from .btf import libbpf_path
 
 
@@ -98,7 +98,9 @@ def resolve_tools(tools_dir: Path | None, avbtool: str) -> dict[str, Path]:
     return tools
 
 
-def toolchain_identity(toolchain: Path, host_tools: dict[str, Path]) -> dict[str, Any]:
+def toolchain_identity(
+    toolchain: Path, host_tools: dict[str, Path], ccache: str | None = None,
+) -> dict[str, Any]:
     toolchain = toolchain.expanduser().resolve()
     if not toolchain.is_dir():
         raise PipelineError(f"toolchain directory does not exist: {toolchain}")
@@ -114,11 +116,49 @@ def toolchain_identity(toolchain: Path, host_tools: dict[str, Path]) -> dict[str
         name: {"path": str(path), "sha256": sha256_file(path)}
         for name, path in sorted(host_tools.items())
     }
-    return {
+    identity = {
         "path": str(toolchain),
         "clang_version": version[0],
         "binaries": binaries,
         "host_tools": host,
+    }
+    if ccache:
+        ccache_path = find_tool(ccache)
+        reject_whitespace([ccache_path])
+        identity["ccache"] = {"path": str(ccache_path), "sha256": sha256_file(ccache_path)}
+    return identity
+
+
+def rust_toolchain_identity(rust_toolchain: Path | None) -> dict[str, Any] | None:
+    if rust_toolchain is None:
+        return None
+    rust_toolchain = rust_toolchain.expanduser().resolve()
+    if not rust_toolchain.is_dir():
+        raise PipelineError(f"Rust toolchain directory does not exist: {rust_toolchain}")
+    binaries = {}
+    for name in ("rustc", "rustdoc", "rustfmt"):
+        path = rust_toolchain / name
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise PipelineError(f"Rust toolchain is missing executable: {path}")
+        binaries[name] = {"path": str(path), "sha256": sha256_file(path)}
+    versions = {
+        name: run(
+            [str(rust_toolchain / name), "--version", "--verbose"]
+            if name == "rustc" else
+            [str(rust_toolchain / name), "--version"],
+            capture=True,
+        ).stdout
+        for name in ("rustc", "rustdoc", "rustfmt")
+    }
+    rust_src = rust_toolchain.parent / "lib" / "rustlib" / "src" / "rust" / "library"
+    if not rust_src.is_dir():
+        raise PipelineError(f"Rust standard library source is missing: {rust_src}")
+    return {
+        "path": str(rust_toolchain),
+        "binaries": binaries,
+        "versions": versions,
+        "rust_lib_src": str(rust_src),
+        "rust_lib_src_sha256": tree_digest(rust_src),
     }
 
 
@@ -179,6 +219,8 @@ def build_environment(
     toolchain: Path,
     tools_dir: Path | None,
     output: Path | None = None,
+    rust_toolchain: Path | None = None,
+    ccache: str | None = None,
 ) -> dict[str, str]:
     build = manifest.get("build", {})
     env = os.environ.copy()
@@ -190,13 +232,17 @@ def build_environment(
     ):
         env.pop(name, None)
     env["PATH"] = ":".join(
-        [str(toolchain.resolve())]
+        ([str(rust_toolchain.resolve())] if rust_toolchain else [])
+        + [str(toolchain.resolve())]
         + ([str(tools_dir.resolve())] if tools_dir else [])
         + [env.get("PATH", "")]
     )
     env["ARCH"] = manifest["target"].get("arch", "arm64")
     env["LLVM"] = "1"
     env["CC"] = "clang"
+    if ccache:
+        env["CC"] = f"{shlex.quote(ccache)} {shlex.quote(str(toolchain.resolve() / 'clang'))}"
+        env["CCACHE_COMPILERCHECK"] = "content"
     env["LD"] = "ld.lld"
     env["AR"] = "llvm-ar"
     env["NM"] = "llvm-nm"
@@ -216,6 +262,15 @@ def build_environment(
     env["KBUILD_BUILD_HOST"] = build.get("build_host", "builder")
     env["KBUILD_BUILD_VERSION"] = str(build.get("build_version", 1))
     env["LOCALVERSION"] = build.get("localversion", "")
+    if rust_toolchain:
+        rust_toolchain = rust_toolchain.expanduser().resolve()
+        env["RUSTC"] = str(rust_toolchain / "rustc")
+        env["RUSTDOC"] = str(rust_toolchain / "rustdoc")
+        env["RUSTFMT"] = str(rust_toolchain / "rustfmt")
+        env["HOSTRUSTC"] = env["RUSTC"]
+        env["RUST_LIB_SRC"] = str(
+            rust_toolchain.parent / "lib" / "rustlib" / "src" / "rust" / "library"
+        )
     path_maps: list[str] = []
     for name, path in roots.items():
         for option in ("-ffile-prefix-map", "-fdebug-prefix-map", "-fmacro-prefix-map"):
@@ -228,6 +283,11 @@ def build_environment(
     env["KCFLAGS"] = " ".join(kernel_flags)
     env["KAFLAGS"] = " ".join(path_maps + build.get("kaflags", []))
     return env
+
+
+def kbuild_compiler_args(env: dict[str, str]) -> list[str]:
+    compiler = env.get("CC", "clang")
+    return [f"CC={compiler}"] if compiler != "clang" else []
 
 
 def configure_kernel(
@@ -244,7 +304,7 @@ def configure_kernel(
     marker = kernel_out / ".forge-config-sha256"
     changed = marker.exists() and marker.read_text().strip() != config_sha
     make = ["make", "-C", str(roots["kernel"]), f"O={kernel_out}",
-            f"ARCH={env['ARCH']}", "LLVM=1"]
+            f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env)]
     if changed:
         if getattr(args, "reuse_output", False):
             if (kernel_out / ".config").is_file():
@@ -290,7 +350,7 @@ def prepare_kernel(
 ) -> tuple[Path, str]:
     kernel_out = configure_kernel(args, manifest, roots, output, env)
     make = ["make", "-C", str(roots["kernel"]), f"O={kernel_out}",
-            f"ARCH={env['ARCH']}", "LLVM=1"]
+            f"ARCH={env['ARCH']}", "LLVM=1", *kbuild_compiler_args(env)]
     jobs = str(args.jobs or manifest.get("build", {}).get("jobs", 8))
     kernel_env = env.copy()
     if modpost_warn:

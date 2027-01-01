@@ -128,8 +128,9 @@ def stage_images(
     boot_stage = staging / "vendor_boot"
     unpack_vendor_ramdisk(materials / "vendor_ramdisk.tar", boot_stage)
     boot_modules = boot_stage / "lib/modules"
-    boot_softdep = policy / "vendor_boot.softdep"
-    dlkm_softdep = policy / "vendor_dlkm.softdep"
+    module_cfg = manifest.get("modules", {})
+    boot_softdep = policy / module_cfg.get("vendor_boot_softdep", "vendor_boot.softdep")
+    dlkm_softdep = policy / module_cfg.get("vendor_dlkm_softdep", "vendor_dlkm.softdep")
     recovery = list(plan["vendor_boot"])
     if recovery_modules is not None:
         recovery = recovery_module_order(
@@ -612,6 +613,19 @@ def _read_boot_cmdline(image: Path) -> str:
 
 def _verify_boot_memory_args(cmdline: str, config: dict[str, Any]) -> None:
     tokens = dict(token.split("=", 1) for token in cmdline.split() if "=" in token)
+    if config.get("standard_dt_ramoops"):
+        forbidden = (
+            "ramoops.mem_address", "ramoops.mem_size", "ramoops.record_size",
+            "ramoops.console_size", "ramoops.pmsg_size", "ramoops.ftrace_size",
+            "ramoops.mem_type", "ramoops.ecc", "spl.bb",
+        )
+        present = [name for name in forbidden if name in tokens]
+        if present:
+            raise PipelineError(
+                "standard DT ramoops must not be overridden by boot cmdline: "
+                + ", ".join(present)
+            )
+        return
     expected = {
         "ramoops.mem_address": config["ramoops_window"]["address"],
         "ramoops.mem_size": config["ramoops_window"]["size"],

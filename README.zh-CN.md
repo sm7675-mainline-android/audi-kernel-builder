@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-`forge.py` 为 OnePlus Ace 3V（Audi / SM7675）构建 Android 6.18 GKI 内核和厂商模块，并打包 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 四个 Android 分区镜像。构建时显式指定内核、Qualcomm MSM 驱动、OnePlus vendor 驱动、LLVM 工具链、目标清单、输出目录和设备材料。构建器使用 Python 3.12 或更新版本的标准库。
+`forge.py` 为 OnePlus Ace 3V（Audi / SM7675）构建 Android GKI 内核和厂商模块，并打包 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 四个 Android 分区镜像。构建输入包括内核、Qualcomm MSM 驱动、OnePlus vendor 驱动、LLVM 工具链、目标清单、输出目录和设备材料。构建器使用 Python 3.12 或更新版本的标准库。
 
 目标配置中的 `images.vendor_boot.recovery_modules_list` 从已构建的模块中选择 recovery 需要额外加载的模块。暂存阶段会把这些模块及其硬依赖和可用的软依赖一并复制进 ramdisk，并写入 `modules.load.recovery`。正常启动的 `modules.load` 与 `vendor_dlkm` 的模块归属保持原样。校验 recovery 时，符号提供者仅限内核和 ramdisk 中的模块。宿主机需要支持 split BTF 和 distilled BTF 的 libbpf，构建收据会记录实际使用的共享库及其 SHA-256。
 
@@ -12,41 +12,54 @@
 
 ## 构建输入
 
-请使用同一套 SM7675 移植源码。`Makefile` 默认从以下位置读取输入。
+SM7675 提供两个构建目标。Make 根据 `VERSION` 选择目标配置和配套输入，未指定时选 6.18，不支持的版本会报错。
+
+| 版本 | 目标配置 | 检查配置 |
+| --- | --- | --- |
+| 6.18 | `targets/cliffs/sm7675.toml` | `make VERSION=6.18 print-config` |
+| 7.3 | `targets/cliffs/sm7675-7.3.toml` | `make VERSION=7.3 print-config` |
+
+两个版本采用相同的目录布局。以下路径相对于构建系统根目录，源码和工具链须与所选版本匹配。
 
 | 变量 | 默认路径 | 内容 |
 | --- | --- | --- |
-| `KERNEL_SRC` | `src/kernel/` | 已适配 SM7675 的 Android 6.18 GKI 内核 |
-| `MSM_SRC` | `src/msm/` | 已适配的 Qualcomm MSM 驱动，含 `oneplus-6.18-compat/` |
-| `VENDOR_SRC` | `src/vendor/` | 已适配的 OnePlus 驱动仓库，包含 `vendor/` |
-| `TOOLCHAIN` | `src/llvm/bin/` | Android LLVM 工具链的可执行文件 |
+| `KERNEL_SRC` | `src/kernel/` | Android GKI 内核源码 |
+| `MSM_SRC` | `src/msm/` | Qualcomm MSM 驱动 |
+| `VENDOR_SRC` | `src/vendor/` | OnePlus 驱动仓库，包含 `vendor/` |
+| `COMPAT_SRC` | `$(MSM_SRC)/oneplus-$(VERSION)-compat/` | 对应版本的兼容层 |
+| `TOOLCHAIN` | `src/llvm/bin/` | Android LLVM 工具 |
+| `RUST_TOOLCHAIN` | `src/rust/bin/` （7.3） | `rustc`、`rustdoc`、`rustfmt` 和配套的 `rust-src`；6.18 默认不指定 |
 | `MATERIALS` | `device-materials/` | 对应 ROM 的[设备材料](#设备材料) |
+| `OUT` | `out/current/` | 当前版本的构建产物与收据 |
 
-可用 Make 变量、环境变量或本地 `local.mk` 覆盖路径。构建器接受本地源码改动，构建收据记录各仓 Git 提交、已跟踪文件与未被忽略的未跟踪文件的改动摘要，以及兼容层源码摘要。发布时请指定彼此匹配、经过测试的提交和工具链版本。
-SM7675 目标使用 `build.kernel_defconfig = "gki_defconfig"`，从所选内核的 `arch/arm64/configs/` 读取配置，再由 Kconfig 展开到 `out/current/kernel-out/.config`。自定义目标也可以用 `build.kernel_config` 指定配置。两种方式只能选一种。
+模块清单和软依赖位于 `targets/cliffs/modules/`。可通过命令行、环境变量或未纳入版本控制的 `local.mk` 覆盖路径。若两个版本使用不同路径，可在 `local.mk` 中用 `ifeq ($(VERSION),7.3)` 区分。切换版本时不要复用另一版本的产物。
+
+目标可用 `extends` 继承同目录或子目录中的 TOML。表递归合并，数组和标量整项覆盖；循环继承会报错。构建身份记录展开后的配置、源码提交及工作树摘要、兼容层、工具链和 Rust 标准库源码摘要。发布时使用经过验证的匹配版本。
+SM7675 目标使用 `build.kernel_defconfig = "gki_defconfig"`，从所选内核的 `arch/arm64/configs/` 读取配置，再由 Kconfig 展开到 `$(OUT)/kernel-out/.config`。自定义目标也可以用 `build.kernel_config` 指定配置。两种方式只能选一种。
 
 `make config FORGE_ARGS=--reuse-output` 根据最新 defconfig 重新生成 `.config`，保存 `.config.previous`，并输出规范化的 `kernel-out/defconfig`。后续 `make kernel` 利用保留的 Kbuild 对象文件重编受影响的部分。配置变化时，需要显式允许复用已有输出，打包阶段也会等新内核构建完成后再接受新的内核收据。
 
-迭代开发时，`--reuse-output` 允许在输入身份变化后复用同一输出目录，旧身份保存在 `build-identity.previous.json`。模块与暂存收据仍须重新验证或生成。发布构建使用干净的输出目录。只重打镜像时，如果旧版收据记录的源码内容与其他输入仍然匹配，也可继续使用该收据。
+`--reuse-output` 允许复用目录并保存旧身份到 `build-identity.previous.json`。只有完整计划、构建身份、内核 release、基础 BTF 和两份模块哈希均匹配时，非定向增量构建才跳过外部 Kbuild。旧收据缺少新字段时，先运行 `make kernel FORGE_ARGS=--reuse-output`，再运行 `make build-modules INCREMENTAL=1 FORGE_ARGS=--reuse-output` 和 `make stage FORGE_ARGS=--reuse-output`。各阶段须使用同一版本和路径。
+
+只调整厂商模块加载顺序时，重新执行 `make stage FORGE_ARGS=--reuse-output` 再打包，原编译计划和收据仍匹配时不必重编模块。`image` 会拒绝过期的暂存输入。`ALLOW_MIXED_ARTIFACTS=1`（`--allow-mixed-artifacts`）仅供开发，用于 `stage`、`image`、`boot` 和 `system-dlkm`。它跳过源码与工具链身份检查，允许计划变化，但厂商模块仍须匹配内核 release、基础 BTF 和剥离后哈希。混用暂存和镜像会标记在收据中，混用暂存须用同一开关打包或重新暂存。发布请用干净输出并执行 `verify`。
 
 模块解析仅使用上述移植源码。不同 WLAN 芯片的模块使用 vendor Kbuild 和各自的 Pineapple GKI 配置。
 
 ## 构建命令
 
-在构建系统目录运行下列命令。如果覆盖源码或工具链路径，请在各阶段使用相同的参数。
+在构建系统目录任选下面一组命令。各阶段须使用相同的版本和路径覆盖参数。
 
 ```sh
-make doctor MATERIALS=/absolute/device-materials
-make all MATERIALS=/absolute/device-materials
+make VERSION=6.18 doctor
+make VERSION=6.18 all
 
-make boot
-make system-dlkm MATERIALS=/absolute/device-materials
-make verify MATERIALS=/absolute/device-materials
+make VERSION=7.3 doctor
+make VERSION=7.3 all
 ```
 
-`Makefile` 支持 `KERNEL_SRC`、`MSM_SRC`、`VENDOR_SRC`、`TOOLCHAIN`、`TOOLS_DIR`、`OUT`、`TARGET`、`MATERIALS`、`BOOT_CMDLINE` 和 `PARTITION`。兼容层默认取所选 MSM 源码下的 `oneplus-6.18-compat`，可用 `COMPAT_SRC` 或 `--compat-src` 覆盖。通过 `FORGE_ARGS` 可传入额外选项，如 `--extra-src NAME=PATH` 或 `--module-jobs 2`。
+下文列出的构建阶段也可通过 Make 单独执行。用 `TOOLS_DIR` 指定 Android 宿主工具，`BOOT_CMDLINE` 覆盖启动参数，`MODULE_JOBS` 控制并发组数。`FORGE_ARGS` 可传递 `--extra-src NAME=PATH` 等通用选项。
 
-也可以在任意目录直接调用 `forge.py`。Kbuild 的源码、输出和工具链路径须避免空白字符。
+也可以在任意目录直接调用 `forge.py`。Kbuild 的源码、输出和工具链路径须避免空白字符。 直接调用时，`--compat-src` 默认指向 MSM 树下的 `oneplus-6.18-compat`。构建 7.3 时请指定 `--target`、`--compat-src` 和 `--rust-toolchain`。
 
 ```sh
 python3 /path/to/build-system/forge.py \
@@ -66,11 +79,11 @@ python3 /path/to/build-system/forge.py \
 2. `plan` 解析两份厂商模块列表并生成 `plan.json`。
 3. `config` 展开内核配置并运行 `savedefconfig`。`kernel` 准备隔离的输出目录，应用目标配置，编译内核和树内模块。
 4. `build-modules` 编译外部模块，检查模块名以及与所构建内核对应的 `vermagic`。
-5. `reuse-staged-modules` 用于仅新增或修改内核树内模块、且已有匹配暂存收据的情况。它核对外部模块组、暂存树摘要和模块 `vermagic`，记录每个复用的产物。外部模块仍须先完成构建。
+5. `reuse-staged-modules` 用于仅新增或修改内核树内模块、且已有匹配暂存收据的情况。它核对外部模块组、暂存树摘要和模块 `vermagic`，记录每个复用的产物。外部模块仍须先完成构建。 此阶段仅提供 CLI 入口。
 6. `stage` 将已编译模块与设备材料合并，重新生成 `modules.dep` 和 `modules.load`，输出确定性的厂商镜像暂存目录。
-7. `image` 生成两个厂商镜像，可用 `--partition vendor_boot` 或 `--partition vendor_dlkm` 只生成其中一个。SM7675 的 `vendor_boot` 会在拼接的每份 DTB 中加入固定的 `splashlog_bb` 和 `ramoops_window` 保留区。收据与校验阶段会核对每份内嵌 FDT 和相应的 boot cmdline。
+7. `image` 生成两份厂商镜像，`PARTITION=vendor_boot` 或 `PARTITION=vendor_dlkm` 可指定单个分区。默认目标插入 `splashlog_bb` 和 `ramoops_window`。标准 DT 模式改写 `ramoops_region`，按配置更新 CVP 互连、Cliffs VIDC 的五个 context bank 和 bootargs。校验逐份读回 FDT，非 Cliffs 变体不改写 VIDC。
 8. `boot` 直接打包已有内核 `Image` 和目标启动参数。此步只需现成的内核输出。
-9. `system-dlkm` 从同一 `kernel-out` 取出 GKI 模块，按目标列表顺序生成文件系统，并加入指定的 `etc` 材料。为兼容 ROM，镜像内仍使用 `lib/modules/android17-6.1/` 路径，模块来自 6.18 内核。
+9. `system-dlkm` 从同一 `kernel-out` 取出 GKI 模块，按目标列表顺序生成文件系统，并加入指定的 `etc` 材料。为兼容 ROM，默认 6.18 目标的镜像内仍使用 `lib/modules/android17-6.1/` 路径。
 10. `verify` 校验四镜像的收据、AVB footer 和 EROFS 文件系统，并读回模块进行检查。`all` 完成内核与厂商模块编译、四镜像打包及校验，最后写入构建收据。
 
 `verify` 会解包 `vendor_boot`、`vendor_dlkm` 和 `system_dlkm`，用实际交付的模块及 `vmlinux` 核对每个导入符号的 CRC，同时检查符号提供者与内核发行版本。结果写入 `logs/delivered-abi-audit.json`。仅有外部模块组的 `Module.symvers` 无法确认对应模块已打包。
@@ -78,6 +91,19 @@ python3 /path/to/build-system/forge.py \
 BTF 检查用 libbpf 将实际交付模块与当前 `vmlinux` 配对解析，包括 distilled `.BTF.base` 的重定位。结果写入 `logs/delivered-btf-audit.json`，缺少 BTF 的模块会单独列出。模块收据记录内核 `.BTF` 摘要。摘要变化后，增量构建会刷新使用普通 split BTF 的模块，即使符号 CRC 没变。BTF 失效的 distilled 模块也会重新构建。暂存阶段会拒绝过期的 BTF 收据。
 
 排查某个外部模块组时，可从 `plan.json` 查找组 ID，再运行 `check-group --group-id ID`。该命令只运行该组的索引阶段，写入 `group-checks/ID.json` 和专用日志。用于交付的模块收据由完整模块阶段生成。构建失败时，可从 `module-failures.json` 找到失败组及各组日志。
+
+### ccache 编译缓存
+
+6.18 和 7.3 默认都不启用 ccache。安装后，在 Make 命令中加入 `CCACHE=ccache`，或在 `local.mk` 中设置 `CCACHE ?= ccache`。也可指定可执行文件的绝对路径。直接调用 `forge.py` 时使用 `--ccache ccache`。
+
+```sh
+make VERSION=6.18 CCACHE=ccache FORGE_ARGS=--reuse-output kernel
+make VERSION=7.3 CCACHE=ccache FORGE_ARGS=--reuse-output all
+```
+
+ccache 缓存内核、树内模块、外部模块和 KernelSU 的目标 C 编译，不缓存 Rust 编译或链接。构建器按编译器内容校验缓存，沿用 ccache 的默认缓存目录或环境变量 `CCACHE_DIR`。用 `ccache -s` 查看命中统计。
+
+启用时，构建身份记录 ccache 的路径和 SHA-256。首次切换开关并沿用已有输出时，构建阶段须显式传入 `FORGE_ARGS=--reuse-output`。同一批产物的编译和后续打包须保持相同设置。`--reuse-output` 复用 Kbuild 输出，与 ccache 独立。
 
 ### 增量构建
 
@@ -107,7 +133,12 @@ make all MATERIALS=/absolute/device-materials INCREMENTAL=1 FORGE_ARGS=--reuse-o
 
 ### KernelSU LKM
 
-`make kernelsu KERNELSU_SRC=/path/to/KernelSU` 以已完成的 `out/current/kernel-out` 为基础构建独立 LKM。产物位于 `out/current/kernelsu/android17-6.18_kernelsu.ko`，附带源码和构建收据及 ABI/BTF 校验结果。KernelSU 加载器通过 kallsyms 解析未导出的符号，因此 modpost 允许这类引用，每个符号仍须存在于实际的 `vmlinux` 中。已导出符号继续校验 CRC。请通过 KernelSU 管理器的自定义 LKM 选项使用该模块，或使用ksud自定义修补init_boot镜像。
+`make VERSION=6.18 kernelsu` 和 `make VERSION=7.3 kernelsu` 分别使用对应版本已完成的 `$(OUT)/kernel-out` 构建独立 LKM。KernelSU 源码默认放在 `src/KernelSU/`，也可用 `KERNELSU_SRC` 指定。构建器根据内核收据核对过的 `kernelrelease` 自动选择文件名：
+
+- 6.18：`$(OUT)/kernelsu/android17-6.18_kernelsu.ko`
+- 7.3：`$(OUT)/kernelsu/android18-7.3_kernelsu.ko`
+
+产物附带源码和构建收据及 ABI/BTF 校验结果。KernelSU 加载器通过 kallsyms 解析未导出的符号，因此 modpost 允许这类引用，每个符号仍须存在于实际的 `vmlinux` 中。已导出符号继续校验 CRC。
 
 若只需基于现有 `kernel-out` 编译 KSU，且内核源码树身份已变化，可显式跳过该项源码身份比较：`make kernelsu KERNELSU_SRC=/path/to/KernelSU KERNELSU_ARGS=--allow-kernel-source-mismatch`。该选项只忽略内核源码树身份；工具链、配置、其他源码树、内核收据、运行时符号和 ABI/BTF 校验仍会检查。构建收据会记录此选项。可用 `--profile generic` 关闭 BakaSU 专用 Make 配置，也可用 `--output-subdir`、`--artifact-name` 和重复的 `--make-variable=CONFIG_NAME=value` 指定独立输出、文件名及 Kbuild 变量。
 
@@ -130,6 +161,8 @@ bash tools/export-device-materials.sh /absolute/device-materials \
 脚本会生成一份候选锁文件供比较。ROM 或文件内容改变时应先核对差异，再更新发布用锁文件。请提交 `vendor_ramdisk.tar` 本身，以保留 Git 工作树无法完整表示的文件权限。
 
 ## GitHub Actions
+
+此工作流仅构建 6.18。
 
 在 Actions 页面手动运行 **Build Audi 6.18**。工作流定义位于 `.github/workflows/build-audi-6.18.yml`，会检出以下仓库。四镜像校验后先上传四镜像 artifact，再依次尝试构建 BakaSU、KernelSU、SukiSU-Nova 的 LKM；KSU 源码按项目名单独克隆，并在本地构建副本的 `kernel/core/init.c` 中补入 Android GKI VFS 命名空间导入，不会改动上游仓库。各 LKM 有单独版本化文件名、构建收据和校验结果。单个 LKM 失败不会撤回已上传的四镜像；部分或全部 LKM 失败会记录在 KSU 构建摘要中。
 
@@ -160,7 +193,7 @@ LKM 源码仓为 `Baka-SU/BakaSU`、`tiann/KernelSU` 与 `SukiSU-Nova/SukiSU-Nov
 
 ## 输出与复用
 
-每个 `--out` 目录对应一份 `build-identity.json`，记录目标与配置哈希、源码提交及工作树摘要、LLVM 和打包工具的哈希、Python 运行时及构建流水线实现。生成文件使用固定的 `umask`。源码改动后可使用干净输出，也可显式启用增量复用。模块和暂存收据用于防止不同批次的产物混用。`SHA256SUMS.txt` 和镜像收据记录成品哈希与打包输入。已有匹配的内核输出时，`boot` 和 `system-dlkm` 可单独重打。
+`build-identity.json` 记录构建输入，`modules-receipt.json` 和 `staging-receipt.json` 记录模块与暂存状态，`images-receipt.json` 和 `SHA256SUMS.txt` 记录镜像及其哈希。`all` 另写 `build-receipt.json`。内核输出匹配时可独立重打 `boot` 和 `system-dlkm`。
 
 暂存阶段将文件时间统一为目标清单中的 `source_date_epoch`。cpio 使用可重复生成模式，EROFS 固定 UUID、时间戳、路径排序和工作线程数。EROFS 打包器从生成的 PAX 归档读取 `security.selinux` 条目，因此可以在普通用户权限下生成带标签的镜像。
 

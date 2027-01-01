@@ -44,9 +44,48 @@ class Candidate:
     kcflags: tuple[str, ...] = ()
 
 
-def load_toml(path: Path) -> dict[str, Any]:
-    with path.open("rb") as stream:
-        return tomllib.load(stream)
+def load_toml(path: Path, *, _parents: tuple[Path, ...] = ()) -> dict[str, Any]:
+    path = path.resolve()
+    if path in _parents:
+        chain = " -> ".join(str(item) for item in (*_parents, path))
+        raise PipelineError(f"target inheritance cycle: {chain}")
+    try:
+        with path.open("rb") as stream:
+            manifest = tomllib.load(stream)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise PipelineError(f"cannot load TOML {path}: {error}") from error
+    parent_name = manifest.pop("extends", None)
+    if parent_name is None:
+        return manifest
+    if not isinstance(parent_name, str) or not parent_name:
+        raise PipelineError(f"invalid target inheritance in {path}")
+    parent = (path.parent / parent_name).resolve()
+    try:
+        parent.relative_to(path.parent.resolve())
+    except ValueError as error:
+        raise PipelineError(f"target inheritance escapes its directory: {parent}") from error
+    if not parent.is_file():
+        raise PipelineError(f"parent target does not exist: {parent}")
+
+    def merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+        result = dict(base)
+        for key, value in overlay.items():
+            if isinstance(value, dict) and isinstance(result.get(key), dict):
+                result[key] = merge(result[key], value)
+            else:
+                result[key] = value
+        return result
+
+    return merge(load_toml(parent, _parents=(*_parents, path)), manifest)
+
+
+def module_name_array(config: dict[str, Any], key: str) -> list[str]:
+    names = config.get(key, [])
+    if not isinstance(names, list) or any(
+        not isinstance(name, str) or not MODULE_NAME.fullmatch(name) for name in names
+    ):
+        raise PipelineError(f"{key} must be an array of module names without .ko suffixes")
+    return names
 
 
 def read_module_list(path: Path) -> list[str]:
@@ -347,7 +386,10 @@ def build_plan(
 ) -> dict[str, Any]:
     target_dir = manifest_path.parent
     module_cfg = manifest["modules"]
-    boot = read_module_list(target_dir / module_cfg["vendor_boot_list"])
+    boot = list(module_name_array(module_cfg, "vendor_boot_prepend"))
+    boot.extend(read_module_list(target_dir / module_cfg["vendor_boot_list"]))
+    boot.extend(module_name_array(module_cfg, "vendor_boot_extra"))
+    boot = list(dict.fromkeys(boot))
     dlkm = read_module_list(target_dir / module_cfg["vendor_dlkm_list"])
     excluded = set(module_cfg.get("exclude", []))
     overlap = sorted((set(boot) & set(dlkm)) - excluded)

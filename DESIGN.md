@@ -4,7 +4,7 @@
 
 本系统把四镜像的产出拆成可独立复用的阶段，
 每个阶段只接受显式输入，并把输入摘要写入收据。SM7675 需要适配过的 Android
-6.18 GKI 内核、Qualcomm MSM 平台驱动和 OnePlus vendor 源码。三个输入相互独立，
+6.18 或 7.3 GKI 内核、Qualcomm MSM 平台驱动和 OnePlus vendor 源码。三个输入相互独立，
 不依赖宿主目录名称。旧 MSM 合并实验树不能作为 GKI `Image` 的来源。
 
 ## 阶段图
@@ -33,7 +33,7 @@ doctor -> plan -> kernel -> build-modules -> stage -> vendor_boot + vendor_dlkm
 ## 可扩展点
 
 - 新设备通过 `targets/<name>/<soc>.toml` 声明清单、Kconfig、源码映射和镜像参数。
-- 当前兼容头文件位于所选 MSM 源树的 `oneplus-6.18-compat/`；也可显式传入独立
+- Make 默认从所选 MSM 源树的 `oneplus-$(VERSION)-compat/` 读取兼容头文件；也可显式传入独立
   的 compat 树。其内容摘要进入构建身份，不要求预先登记版本。构建只修改隔离的
   源码视图，不写回原始 MSM/vendor 仓库。
 - Oplus DDK 单源模块通过 `kind = "bazel"` 的显式 source recipe 生成最小 Kbuild。

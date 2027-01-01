@@ -12,10 +12,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from buildsys.catalog import PipelineError, build_plan, kernel_config_path, source_roots
+from buildsys.catalog import PipelineError, build_plan, kernel_config_path, load_toml, source_roots
 from buildsys.common import find_tool, tree_digest
 from buildsys.images import _has_xattr, _merge_softdep, _sanitize_module_aliases
-from buildsys.kernelsu import build_kernelsu
+from buildsys.kernelsu import _artifact_name, build_kernelsu
 from buildsys.modules import (
     _apply_source_patches,
     _external_command,
@@ -27,6 +27,7 @@ from buildsys.modules import (
     _local_file_times,
     _restore_local_file_times,
     _prune_module_cache,
+    _reusable_module_receipt,
     _stale_module_cache,
     _prepare_bazel_source,
     _source_patch_overlay_flags,
@@ -35,14 +36,21 @@ from buildsys.modules import (
     build_modules,
 )
 from buildsys.pipeline import (
+    _build_identity,
     _check_identity,
+    _packaging_context,
     _require_packaging_identity,
     _require_kernel_receipt,
     _source_states,
+    _stage_identity,
+    _verify_modules_receipt,
     parser,
 )
 from buildsys.toolchain import configure_kernel, prepare_kernel, source_state
-from buildsys.toolchain import build_environment, module_kcflags
+from buildsys.toolchain import (
+    LLVM_TOOLS, build_environment, kbuild_compiler_args, module_kcflags,
+    rust_toolchain_identity, toolchain_identity,
+)
 
 
 class BuildPlanTests(unittest.TestCase):
@@ -65,6 +73,77 @@ class BuildPlanTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_inherited_build_settings_change_identity(self) -> None:
+        parent = self.target_dir / "parent.toml"
+        target = self.target_dir / "target.toml"
+        parent.write_text('[build]\nkernel_config = "kernel.config"\nlocalversion = "-old"\n')
+        target.write_text('extends = "parent.toml"\n[target]\narch = "arm64"\n')
+        before = _build_identity(target, load_toml(target), {}, {}, self.roots)
+        parent.write_text(parent.read_text().replace("-old", "-new"))
+        after = _build_identity(target, load_toml(target), {}, {}, self.roots)
+        self.assertNotEqual(before["target_sha256"], after["target_sha256"])
+        self.assertNotEqual(before["build_settings_sha256"], after["build_settings_sha256"])
+        (self.root / "build-identity.json").write_text(json.dumps(before))
+        with self.assertRaisesRegex(PipelineError, "kernel build inputs changed"):
+            _require_packaging_identity(self.root, after, target, self.roots, {}, gki_only=True)
+
+    def test_target_inheritance_reports_cycle(self) -> None:
+        child = self.target_dir / "target.toml"
+        parent = self.target_dir / "parent.toml"
+        child.write_text('extends = "parent.toml"\n')
+        parent.write_text('extends = "target.toml"\n')
+        with self.assertRaisesRegex(PipelineError, "cycle: .*target.toml.*parent.toml.*target.toml"):
+            load_toml(child)
+
+    @patch("buildsys.pipeline.check_materials", return_value={})
+    @patch("buildsys.pipeline.sha256_file", return_value="policy")
+    @patch("buildsys.pipeline.target_file")
+    def test_staging_identity_preserves_module_load_order(self, *_mocks) -> None:
+        target = self.target_dir / "target.toml"
+        plan = {"vendor_boot": ["first", "second"], "vendor_dlkm": []}
+        before = _stage_identity(target, {}, self.root, plan)
+        reordered = dict(plan, vendor_boot=["second", "first"])
+        self.assertNotEqual(before, _stage_identity(target, {}, self.root, reordered))
+
+    @patch("buildsys.btf.base_btf_sha256", return_value="new-btf")
+    def test_mixed_packaging_rejects_stale_btf(self, _btf) -> None:
+        (self.root / "kernelrelease.txt").write_text("release")
+        (self.root / "build-identity.json").write_text("{}")
+        (self.root / "modules-receipt.json").write_text(json.dumps({
+            "kernelrelease": "release", "base_btf_sha256": "old-btf",
+        }))
+        with self.assertRaisesRegex(PipelineError, "another vmlinux"):
+            _verify_modules_receipt(self.root, {"modules": {}}, allow_mixed_artifacts=True)
+
+    @patch("buildsys.toolchain.run", return_value=SimpleNamespace(stdout="version"))
+    def test_rust_library_changes_identity(self, _run) -> None:
+        binaries = self.root / "bin"
+        binaries.mkdir()
+        for name in ("rustc", "rustdoc", "rustfmt"):
+            (binaries / name).touch(mode=0o755)
+        source = self.root / "lib/rustlib/src/rust/library/core.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text("old")
+        before = rust_toolchain_identity(binaries)
+        source.write_text("new")
+        self.assertNotEqual(before, rust_toolchain_identity(binaries))
+
+    @patch("buildsys.btf.base_btf_sha256", return_value="base")
+    def test_mixed_packaging_checks_stripped_bytes(self, _btf) -> None:
+        (self.root / "kernelrelease.txt").write_text("release")
+        module = self.root / "modules-stripped/example.ko"
+        module.parent.mkdir()
+        module.write_bytes(b"original")
+        (self.root / "modules-receipt.json").write_text(json.dumps({
+            "kernelrelease": "release", "base_btf_sha256": "base",
+            "stripped_sha256": {module.name: hashlib.sha256(module.read_bytes()).hexdigest()},
+        }))
+        plan = {"modules": {"example": {}}}
+        _verify_modules_receipt(self.root, plan, allow_mixed_artifacts=True)
+        module.write_bytes(b"changed")
+        with self.assertRaisesRegex(PipelineError, "stripped module differs"):
+            _verify_modules_receipt(self.root, plan, allow_mixed_artifacts=True)
+
     def test_incremental_cache_drops_removed_module_from_both_copies(self) -> None:
         for name in ("modules", "modules-stripped"):
             directory = self.root / name
@@ -75,6 +154,20 @@ class BuildPlanTests(unittest.TestCase):
         for name in ("modules", "modules-stripped"):
             self.assertFalse((self.root / name / "qseecom_dlkm.ko").exists())
             self.assertEqual((self.root / name / "smcinvoke_dlkm.ko").read_bytes(), b"keep")
+
+    @patch("buildsys.pipeline.resolve_tools", return_value={"mkbootimg": Path("/tools/mkbootimg")})
+    @patch("buildsys.pipeline._toolchain_and_env")
+    @patch("buildsys.pipeline._source_states")
+    def test_mixed_packaging_skips_source_and_toolchain_identity(self, source_states,
+                                                                toolchain, _tools) -> None:
+        args = SimpleNamespace(allow_mixed_artifacts=True, tools_dir=None, avbtool="avbtool")
+        identity, host_tools = _packaging_context(
+            args, {}, {}, self.root, self.target_dir / "target.toml",
+        )
+        self.assertEqual(identity, {})
+        self.assertEqual(host_tools, {"mkbootimg": Path("/tools/mkbootimg")})
+        source_states.assert_not_called()
+        toolchain.assert_not_called()
 
     @patch("buildsys.modules.module_vermagic")
     def test_cache_refreshes_release_changes_and_interrupted_builds(self, vermagic) -> None:
@@ -92,6 +185,46 @@ class BuildPlanTests(unittest.TestCase):
                                 Path("modinfo"), Path("readelf")),
             {"changed", "old", "missing"},
         )
+
+    def test_complete_module_cache_is_reused_only_when_receipts_match(self) -> None:
+        output = self.root / "out"
+        (output / "modules").mkdir(parents=True)
+        (output / "modules-stripped").mkdir()
+        (output / "plan.json").write_text("{}\n")
+        (output / "build-identity.json").write_text("identity\n")
+        module = output / "modules/example.ko"
+        stripped = output / "modules-stripped/example.ko"
+        module.write_bytes(b"module")
+        stripped.write_bytes(b"stripped")
+        receipt = {
+            "scope": "all",
+            "kernelrelease": "7.3-test",
+            "build_identity_sha256": hashlib.sha256(b"identity\n").hexdigest(),
+            "base_btf_sha256": "current-btf",
+            "plan_sha256": hashlib.sha256(b"{}\n").hexdigest(),
+            "module_sha256": {"example.ko": hashlib.sha256(b"module").hexdigest()},
+            "stripped_sha256": {"example.ko": hashlib.sha256(b"stripped").hexdigest()},
+        }
+        (output / "modules-receipt.json").write_text(json.dumps(receipt))
+        plan = {"modules": {"example": {"root": "msm"}}}
+
+        reused = _reusable_module_receipt(
+            output, plan, "7.3-test", receipt["build_identity_sha256"],
+            receipt["base_btf_sha256"],
+        )
+        self.assertEqual(reused["rebuilt_modules"], [])
+        self.assertEqual(reused["reused_modules"], ["example"])
+        self.assertTrue(reused["reused_cache"])
+
+        self.assertIsNone(_reusable_module_receipt(
+            output, plan, "7.3-test", receipt["build_identity_sha256"], "other-btf",
+        ))
+
+        module.write_bytes(b"changed")
+        self.assertIsNone(_reusable_module_receipt(
+            output, plan, "7.3-test", receipt["build_identity_sha256"],
+            receipt["base_btf_sha256"],
+        ))
 
     def test_symvers_excludes_unshipped_companion_providers(self) -> None:
         source = self.root / "Module.symvers"
@@ -254,6 +387,15 @@ class BuildPlanTests(unittest.TestCase):
             next(group for group in plan["groups"] if "wifi-a" in group["modules"])["kcflags"],
             ["-include compat.h"],
         )
+
+    def test_vendor_boot_prepend_keeps_early_providers_first(self) -> None:
+        (self.roots["vendor"] / "vendor/driver").mkdir()
+        manifest = self.manifest(["consumer"], [])
+        manifest["modules"]["vendor_boot_prepend"] = ["provider"]
+
+        plan = build_plan(self.target_dir / "target.toml", self.roots, manifest)
+
+        self.assertEqual(plan["vendor_boot"], ["provider", "consumer"])
 
     def test_different_kbuild_configs_split_build_groups(self) -> None:
         (self.roots["vendor"] / "vendor/driver").mkdir()
@@ -524,8 +666,10 @@ class BuildPlanTests(unittest.TestCase):
                     self.assertEqual(symbols.read_text(),
                                      "0x22222222 sibling drivers/slimbus/slimbus EXPORT_SYMBOL\n")
                     (output / "modules.order").unlink()
-                    (output / "Module.symvers").write_text(
-                        "0x44444444 replaced drivers/slimbus/controller EXPORT_SYMBOL\n")
+                    group_output = output / "drivers/slimbus"
+                    group_output.mkdir(parents=True)
+                    (group_output / "Module.symvers").write_text(
+                        "0x44444444 replaced controller EXPORT_SYMBOL\n")
                     if fail:
                         raise PipelineError("compile failed")
 
@@ -539,10 +683,15 @@ class BuildPlanTests(unittest.TestCase):
                         _finalize_kernel_modules(
                             root / "kernel", output, {"ARCH": "arm64"}, 4, [],
                             root / "build.log", targets=["drivers/slimbus/controller.ko"])
-                self.assertEqual(observed[-1], "drivers/slimbus/controller.ko")
+                self.assertIn("M=drivers/slimbus", observed)
+                self.assertIn(f"MO={output / 'drivers/slimbus'}", observed)
+                self.assertEqual(observed[-1], "controller.ko")
                 self.assertNotIn("modules", observed)
                 self.assertEqual((output / "modules.order").read_text(), "all-modules.ko\n")
-                expected = original if fail else original.replace("0x33333333", "0x44444444")
+                expected = original if fail else original.replace(
+                    "0x33333333 replaced drivers/slimbus/controller EXPORT_SYMBOL",
+                    "0x44444444\treplaced\tdrivers/slimbus/controller\tEXPORT_SYMBOL",
+                )
                 self.assertEqual((output / "Module.symvers").read_text(), expected)
 
     def test_only_selected_requires_module_names(self) -> None:
@@ -991,7 +1140,8 @@ class GeneratedModuleTests(unittest.TestCase):
 
             with patch("buildsys.toolchain.run", side_effect=fake_run):
                 kernel_out, release = prepare_kernel(
-                    args, manifest, {"kernel": kernel}, output, {"ARCH": "arm64"}
+                    args, manifest, {"kernel": kernel}, output,
+                    {"ARCH": "arm64", "CC": "/tools/ccache /llvm/clang"},
                 )
 
             self.assertEqual(release, "test-release")
@@ -999,6 +1149,8 @@ class GeneratedModuleTests(unittest.TestCase):
             self.assertFalse((kernel_out / ".forge-config-pending").exists())
             build_env = next(env for command, env in observed if "Image" in command)
             self.assertEqual(build_env["KBUILD_MODPOST_WARN"], "1")
+            for command, _ in observed:
+                self.assertIn("CC=/tools/ccache /llvm/clang", command)
 
     def test_kernel_config_is_restored_when_marked_output_lost_config(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1144,6 +1296,9 @@ class GeneratedModuleTests(unittest.TestCase):
             self.assertEqual(
                 observed["env"]["KBUILD_EXTRA_SYMBOLS"], str(filtered_symvers)
             )
+            self.assertIn(
+                f"KBUILD_EXTRA_SYMBOLS={filtered_symvers}", observed["command"]
+            )
             self.assertEqual(
                 filtered_symvers.read_text(),
                 "0x22222222 common_external vendor_a EXPORT_SYMBOL\n",
@@ -1153,6 +1308,61 @@ class GeneratedModuleTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_ccache_wraps_only_target_clang_when_enabled(self) -> None:
+        manifest = {"target": {"arch": "arm64"}}
+        with patch.dict(os.environ, {"CC": "host-cc", "CCACHE_DIR": "/cache"}):
+            default = build_environment(manifest, {}, Path("/llvm/bin"), None)
+            cached = build_environment(manifest, {}, Path("/llvm/bin"), None,
+                                       ccache="/usr/bin/ccache")
+
+        self.assertEqual(kbuild_compiler_args(default), [])
+        self.assertEqual(kbuild_compiler_args(cached), ["CC=/usr/bin/ccache /llvm/bin/clang"])
+        self.assertEqual(cached["LD"], default["LD"])
+        self.assertEqual(cached["CCACHE_DIR"], "/cache")
+        self.assertEqual(cached["CCACHE_COMPILERCHECK"], "content")
+
+    def test_ccache_toolchain_identity_records_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in (*LLVM_TOOLS, "ccache"):
+                executable = root / name
+                executable.write_text(f"{name}\n")
+                executable.chmod(0o755)
+            clang_version = subprocess.CompletedProcess([], 0, "clang version fixture\n", "")
+            with patch("buildsys.toolchain.run", return_value=clang_version) as run_tool:
+                self.assertNotIn("ccache", toolchain_identity(root, {}))
+                identity = toolchain_identity(root, {}, str(root / "ccache"))
+                run_tool.assert_called_with([str(root / "clang"), "--version"], capture=True)
+                with self.assertRaisesRegex(PipelineError, "required tool is not available"):
+                    toolchain_identity(root, {}, str(root / "missing-ccache"))
+
+            self.assertEqual(identity["clang_version"], "clang version fixture")
+            self.assertEqual(identity["ccache"], {
+                "path": str(root / "ccache"),
+                "sha256": hashlib.sha256(b"ccache\n").hexdigest(),
+            })
+
+    def test_ccache_argument_is_optional_and_works_on_either_side_of_stage(self) -> None:
+        self.assertIsNone(parser().parse_args(["kernel"]).ccache)
+        for command in (["--ccache", "ccache", "kernel"], ["kernel", "--ccache", "ccache"]):
+            self.assertEqual(parser().parse_args(command).ccache, "ccache")
+
+    def test_kernelsu_artifact_name_uses_kernel_release(self) -> None:
+        for release in ("6.18", "6.18.39-4k-g123abc-dirty", "6.18-rc1"):
+            self.assertEqual(_artifact_name(release, None), "android17-6.18_kernelsu.ko")
+        for release in ("7.3", "7.3.2-4k-g123abc-dirty", "7.3-rc1"):
+            self.assertEqual(_artifact_name(release, None), "android18-7.3_kernelsu.ko")
+        for release in ("7.30.1", "6.180", "8.0", "7.3other"):
+            with self.assertRaisesRegex(PipelineError, "--artifact-name"):
+                _artifact_name(release, None)
+
+    def test_kernelsu_artifact_name_override(self) -> None:
+        for release in ("6.18.1", "7.3.2", "8.0"):
+            self.assertEqual(_artifact_name(release, "custom.ko"), "custom.ko")
+        for name in ("", "../custom.ko", "dir/custom.ko", "custom.img", ".ko"):
+            with self.assertRaisesRegex(PipelineError, "simple .ko filename"):
+                _artifact_name("7.3", name)
+
     def test_kernelsu_ignores_vendor_plan_changes_but_checks_kernel_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
@@ -1339,12 +1549,14 @@ class PipelineTests(unittest.TestCase):
                         "WLAN_ROOT": "{source}",
                     },
                 },
-                {"ARCH": "arm64", "KCFLAGS": "-DLOCAL=1"}, 2, [], False,
+                {"ARCH": "arm64", "KCFLAGS": "-DLOCAL=1", "CC": "/tools/ccache /llvm/clang"},
+                2, [], False,
             )
 
         self.assertIn(f"DATA_ROOT={roots['vendor'] / 'vendor/vendor-data'}", command)
         self.assertIn(f"WLAN_ROOT={source}", command)
         self.assertIn("MODNAME=test_module", command)
+        self.assertIn("CC=/tools/ccache /llvm/clang", command)
         self.assertIn("-DLOCAL=1", env["KCFLAGS"])
         self.assertIn("-DCONFIG_TEST_MODULE", env["KCFLAGS"])
         self.assertIn(f"-include {roots['compat'] / 'compat_header.h'}", env["KCFLAGS"])

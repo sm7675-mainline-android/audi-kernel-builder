@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-`forge.py` builds the Android 6.18 GKI kernel and vendor modules for the OnePlus Ace 3V (Audi / SM7675). It packages four Android partition images (`boot`, `vendor_boot`, `vendor_dlkm`, and `system_dlkm`). The kernel, Qualcomm MSM drivers, OnePlus vendor drivers, LLVM toolchain, target manifest, output directory, and device materials are explicit inputs. The builder uses the Python standard library and requires Python 3.12 or later.
+`forge.py` builds the Android GKI kernel and vendor modules for the OnePlus Ace 3V (Audi / SM7675). It packages four Android partition images (`boot`, `vendor_boot`, `vendor_dlkm`, and `system_dlkm`). Build inputs include the kernel and driver sources, toolchains, target manifest, output directory, and device materials. The builder uses the Python standard library and requires Python 3.12 or later.
 
 The target's `images.vendor_boot.recovery_modules_list` selects extra modules for recovery from the build output. Staging copies these modules, their hard dependencies, and any available soft dependencies into the ramdisk and writes `modules.load.recovery`. Normal boot uses its own `modules.load` and retains the same `vendor_dlkm` module set. Recovery verification resolves symbols against the kernel and ramdisk modules only. The host needs libbpf with split and distilled BTF support. The build receipt records the shared library used and its SHA-256 hash.
 
@@ -12,42 +12,55 @@ Targets can apply hashed `source_patches` and exact `source_replacements` to iso
 
 ## Build inputs
 
-Use matching SM7675 port trees. The `Makefile` uses these input paths by default.
+SM7675 has two build targets. `VERSION` selects the target and its build inputs. Make defaults to 6.18 and rejects unknown versions.
+
+| Version | Target manifest | Inspect configuration |
+| --- | --- | --- |
+| 6.18 | `targets/cliffs/sm7675.toml` | `make VERSION=6.18 print-config` |
+| 7.3 | `targets/cliffs/sm7675-7.3.toml` | `make VERSION=7.3 print-config` |
+
+Both versions use the same layout. Paths below are relative to the builder root. Use sources and toolchains that match the selected version.
 
 | Variable | Default path | Contents |
 | --- | --- | --- |
-| `KERNEL_SRC` | `src/kernel/` | Android 6.18 GKI kernel adapted for SM7675 |
-| `MSM_SRC` | `src/msm/` | Adapted Qualcomm MSM drivers, including `oneplus-6.18-compat/` |
-| `VENDOR_SRC` | `src/vendor/` | Adapted OnePlus driver repository containing `vendor/` |
-| `TOOLCHAIN` | `src/llvm/bin/` | Android LLVM toolchain executables |
-| `MATERIALS` | `device-materials/` | Matching ROM [device materials](#device-materials) |
+| `KERNEL_SRC` | `src/kernel/` | Android GKI kernel sources |
+| `MSM_SRC` | `src/msm/` | Qualcomm MSM drivers |
+| `VENDOR_SRC` | `src/vendor/` | OnePlus driver repository containing `vendor/` |
+| `COMPAT_SRC` | `$(MSM_SRC)/oneplus-$(VERSION)-compat/` | Version-specific compatibility sources |
+| `TOOLCHAIN` | `src/llvm/bin/` | Android LLVM tools |
+| `RUST_TOOLCHAIN` | `src/rust/bin/` (7.3) | `rustc`, `rustdoc`, `rustfmt` with matching `rust-src` installed; unset by default for 6.18 |
+| `MATERIALS` | `device-materials/` | [Device materials](#device-materials) for the matching ROM |
+| `OUT` | `out/current/` | Build outputs and receipts for the selected version |
 
-Override paths with Make variables, environment variables, or a local `local.mk`. The builder accepts local changes. Receipts record each repository's Git commit, digests of changes to tracked files and unignored untracked files, and a digest of the compatibility tree. Use matching, tested commits and toolchain versions for releases.
+Module lists and soft dependencies live in `targets/cliffs/modules/`. Override paths on the command line, in the environment or in an untracked `local.mk`. Use `ifeq ($(VERSION),7.3)` in `local.mk` to scope overrides by version. Do not reuse artifacts across versions.
 
-The SM7675 target sets `build.kernel_defconfig = "gki_defconfig"`. Kconfig reads it from `arch/arm64/configs/` in the selected kernel and expands it into `out/current/kernel-out/.config`. Custom targets can set `build.kernel_config` instead. Choose one configuration input per target.
+A target can use `extends` to inherit a TOML file in its directory or a subdirectory. Tables merge recursively; arrays and scalars replace inherited values. Cycles fail. Build identity covers the resolved manifest, source revisions and working tree digests, compatibility sources, toolchains and Rust library sources. Use tested, matching inputs for releases.
+
+The SM7675 target sets `build.kernel_defconfig = "gki_defconfig"`. Kconfig reads it from `arch/arm64/configs/` in the selected kernel and expands it into `$(OUT)/kernel-out/.config`. Custom targets can set `build.kernel_config` instead. Choose one configuration input per target.
 
 `make config FORGE_ARGS=--reuse-output` regenerates `.config` from the latest defconfig, saves `.config.previous`, and writes a normalized `kernel-out/defconfig`. The next `make kernel` reuses the existing Kbuild objects and rebuilds affected parts. When the configuration changes, explicitly allow output reuse and finish the new kernel build before packaging.
 
-For iterative development, `--reuse-output` lets you reuse the same output directory with changed inputs and saves the previous build identity as `build-identity.previous.json`. Module and staging receipts still need to be validated or regenerated. Use a clean output directory for release builds. When only repackaging images, older receipts can still be used if the recorded source contents and other inputs match.
+`--reuse-output` permits reuse of the directory and saves the previous identity in `build-identity.previous.json`. A full incremental module build skips external Kbuild only when the plan, identity, kernel release, base BTF and both sets of module hashes match. For older receipts missing these fields, run `make kernel FORGE_ARGS=--reuse-output`, then `make build-modules INCREMENTAL=1 FORGE_ARGS=--reuse-output` and `make stage FORGE_ARGS=--reuse-output`. Keep the version and paths consistent throughout.
+
+For a vendor module load-order change alone, rerun `make stage FORGE_ARGS=--reuse-output` before packaging. No module rebuild is necessary if the stored compilation plan and receipts still match. `image` rejects stale staging inputs. The development-only `ALLOW_MIXED_ARTIFACTS=1` (`--allow-mixed-artifacts`) applies to `stage`, `image`, `boot` and `system-dlkm`. It skips source and toolchain identity checks and allows plan changes, but vendor modules must still match the kernel release, base BTF and stripped hashes. Receipts flag mixed staging and images. Packaging mixed staging requires the same flag or a fresh stage. Use clean output and run `verify` for releases.
 
 Module resolution uses the port trees above. WLAN variants use vendor Kbuild and their respective Pineapple GKI profiles.
 
 ## Build commands
 
-Run the following commands from the build-system directory. Use the same source and toolchain overrides at each stage.
+From the build-system directory, choose one of the command pairs below. Keep the same version and path overrides for every stage.
 
 ```sh
-make doctor MATERIALS=/absolute/device-materials
-make all MATERIALS=/absolute/device-materials
+make VERSION=6.18 doctor
+make VERSION=6.18 all
 
-make boot
-make system-dlkm MATERIALS=/absolute/device-materials
-make verify MATERIALS=/absolute/device-materials
+make VERSION=7.3 doctor
+make VERSION=7.3 all
 ```
 
-The `Makefile` accepts `KERNEL_SRC`, `MSM_SRC`, `VENDOR_SRC`, `TOOLCHAIN`, `TOOLS_DIR`, `OUT`, `TARGET`, `MATERIALS`, `BOOT_CMDLINE`, and `PARTITION`. Compatibility sources default to `oneplus-6.18-compat` in the selected MSM tree. Override this with `COMPAT_SRC` or `--compat-src`. Use `FORGE_ARGS` to pass additional options such as `--extra-src NAME=PATH` or `--module-jobs 2`.
+The individual stages below are also Make targets. Use `TOOLS_DIR` for Android host tools, `BOOT_CMDLINE` to override boot arguments, and `MODULE_JOBS` to set group concurrency. Pass common options such as `--extra-src NAME=PATH` through `FORGE_ARGS`.
 
-You can also invoke `forge.py` from any directory. Keep whitespace out of Kbuild source, output, and toolchain paths.
+You can also invoke `forge.py` from any directory. Keep whitespace out of Kbuild source, output, and toolchain paths. The CLI defaults to `oneplus-6.18-compat` in the MSM tree. For 7.3, pass `--target`, `--compat-src` and `--rust-toolchain` explicitly.
 
 ```sh
 python3 /path/to/build-system/forge.py \
@@ -67,11 +80,11 @@ python3 /path/to/build-system/forge.py \
 2. `plan` resolves both vendor module lists and writes `plan.json`.
 3. `config` expands the kernel configuration and runs `savedefconfig`. `kernel` prepares an isolated output directory, applies the target configuration, and builds the kernel and in-tree modules.
 4. `build-modules` compiles external modules and checks their names and `vermagic` against the kernel build.
-5. `reuse-staged-modules` handles changes limited to in-tree kernel modules when a matching staging receipt already exists. It checks external module groups, staging tree digests, and module `vermagic`, and records each reused artifact. This stage requires a completed external module build.
+5. `reuse-staged-modules` handles changes limited to in-tree kernel modules when a matching staging receipt already exists. It checks external module groups, staging tree digests, and module `vermagic`, and records each reused artifact. This stage requires a completed external module build. This stage is CLI-only.
 6. `stage` combines compiled modules with device materials, regenerates `modules.dep` and `modules.load`, and writes reproducible staging trees for the vendor images.
-7. `image` builds both vendor images. Use `--partition vendor_boot` or `--partition vendor_dlkm` to build one. For SM7675, `vendor_boot` packaging adds fixed `splashlog_bb` and `ramoops_window` reserved memory regions to every DTB in the concatenated blob. The receipts and verification cover each embedded FDT and the corresponding boot command line.
+7. `image` builds both vendor images. Set `PARTITION=vendor_boot` or `PARTITION=vendor_dlkm` to select one. The default target adds `splashlog_bb` and `ramoops_window`. Standard DT mode rewrites `ramoops_region`; optional settings update CVP interconnects, the five Cliffs VIDC context banks and bootargs. Verification reads back each FDT. Non-Cliffs variants retain their VIDC settings.
 8. `boot` packages the existing kernel `Image` with the target boot parameters using the completed kernel output.
-9. `system-dlkm` takes GKI modules from the same `kernel-out`, creates the filesystem using the target's module order, and adds the specified `etc` materials. The 6.18 modules are installed under `lib/modules/android17-6.1/` for ROM compatibility.
+9. `system-dlkm` builds the filesystem with GKI modules from the same `kernel-out`, in the target list order, and adds the specified `etc` materials. For ROM compatibility, the default 6.18 target keeps the `lib/modules/android17-6.1/` directory in the image.
 10. `verify` checks receipts, AVB footers, EROFS filesystems, and modules read back from the images. `all` builds the kernel and vendor modules, packages and verifies all four images, and writes the final build receipt.
 
 `verify` extracts modules from `vendor_boot`, `vendor_dlkm`, and `system_dlkm`, then compares each imported symbol's CRC with the exports in the actual delivered modules and `vmlinux`. It also checks symbol providers and the kernel release. Results go to `logs/delivered-abi-audit.json`. An external group's `Module.symvers` lists symbol providers, while this check confirms the providers are in the images.
@@ -79,6 +92,19 @@ python3 /path/to/build-system/forge.py \
 For BTF verification, libbpf parses the modules from the images against the current `vmlinux` and handles relocation of distilled `.BTF.base` metadata. `logs/delivered-btf-audit.json` lists the results, including modules missing BTF. Module receipts record the kernel's `.BTF` digest. When it changes, incremental builds refresh ordinary split-BTF modules even if the symbol CRCs still match. Builds also refresh modules with invalid distilled BTF. Staging rejects outdated BTF receipts.
 
 To investigate an external module group, find its ID in `plan.json` and run `check-group --group-id ID`. This runs only the group's index pass and writes `group-checks/ID.json` and a dedicated log. The complete module stage produces the delivery receipt. On failure, `module-failures.json` identifies the groups and their logs.
+
+### ccache
+
+Both 6.18 and 7.3 build without ccache by default. After installing it, pass `CCACHE=ccache` to Make or set `CCACHE ?= ccache` in `local.mk`. An absolute executable path also works. For direct `forge.py` calls, use `--ccache ccache`.
+
+```sh
+make VERSION=6.18 CCACHE=ccache FORGE_ARGS=--reuse-output kernel
+make VERSION=7.3 CCACHE=ccache FORGE_ARGS=--reuse-output all
+```
+
+ccache caches target C compilation for the kernel, in-tree and external modules, and KernelSU. It does not cache Rust compilation or linking. The builder checks the compiler by content and uses the default cache directory or `CCACHE_DIR`. Run `ccache -s` to inspect hit statistics.
+
+When enabled, the build identity records the ccache path and SHA-256. If you switch modes with an existing output directory, pass `FORGE_ARGS=--reuse-output` to the build stage. Keep the same setting for compilation and subsequent packaging. Kbuild output reuse is independent of ccache.
 
 ### Incremental builds
 
@@ -108,7 +134,12 @@ make all MATERIALS=/absolute/device-materials INCREMENTAL=1 FORGE_ARGS=--reuse-o
 
 ### KernelSU LKM
 
-`make kernelsu KERNELSU_SRC=/path/to/KernelSU` builds a separate LKM against the completed `out/current/kernel-out`. The output is `out/current/kernelsu/android17-6.18_kernelsu.ko`, with source and build receipts and ABI/BTF validation. The KernelSU loader resolves non-exported symbols through kallsyms, so modpost permits their use if each symbol exists in the actual `vmlinux`. Exported symbols still undergo CRC checks. Select the custom LKM in KernelSU Manager or use `ksud` to patch an `init_boot` image with the custom module.
+Use `make VERSION=6.18 kernelsu` or `make VERSION=7.3 kernelsu` to build a separate LKM against the corresponding completed `$(OUT)/kernel-out`. KernelSU sources default to `src/KernelSU/` and can be set with `KERNELSU_SRC`. The builder selects the filename from the `kernelrelease` verified against the kernel receipt:
+
+- 6.18: `$(OUT)/kernelsu/android17-6.18_kernelsu.ko`
+- 7.3: `$(OUT)/kernelsu/android18-7.3_kernelsu.ko`
+
+The output includes source and build receipts and ABI/BTF validation. The KernelSU loader resolves non-exported symbols through kallsyms, so modpost permits their use if each symbol exists in the actual `vmlinux`. Exported symbols still undergo CRC checks.
 
 To build KSU against existing `kernel-out` artifacts after the kernel source identity changes, explicitly allow that one mismatch: `make kernelsu KERNELSU_SRC=/path/to/KernelSU KERNELSU_ARGS=--allow-kernel-source-mismatch`. This skips only the kernel source-tree identity comparison; toolchain, config, other source trees, kernel receipt, runtime-symbol, ABI, and BTF checks remain enabled. The build receipt records the override. Use `--profile generic` to omit BakaSU-specific Make options, and `--output-subdir`, `--artifact-name`, and repeatable `--make-variable=CONFIG_NAME=value` to select separate output paths, artifact names, and Kbuild variables.
 
@@ -131,6 +162,8 @@ bash tools/export-device-materials.sh /absolute/device-materials \
 The script prints a candidate lock for comparison. Review the differences before updating the release lock when the ROM or file contents change. Commit `vendor_ramdisk.tar` itself to preserve file permissions that Git cannot represent in an unpacked tree.
 
 ## GitHub Actions
+
+This workflow builds 6.18 only.
 
 Run **Build Audi 6.18** manually from the Actions tab. The workflow in `.github/workflows/build-audi-6.18.yml` checks out the repositories below. After verifying and uploading the four images, it attempts LKM builds for BakaSU, KernelSU, and SukiSU-Nova sequentially. Each project is cloned separately and its local `kernel/core/init.c` build copy receives the Android GKI VFS namespace import; no upstream repository is modified. LKMs have project/version-specific filenames, receipts, and validation reports. An LKM failure does not affect the already-uploaded four-image artifact and is recorded in the KSU build summary.
 
@@ -161,7 +194,7 @@ The builder is available under the [MIT License](LICENSE). Qualcomm's two module
 
 ## Output and reuse
 
-Each `--out` directory has a `build-identity.json` that records target and configuration hashes, source commits and working tree digests, hashes of LLVM and packaging tools, the Python runtime, and the pipeline implementation. The builder generates files with a fixed `umask`. After source changes, use a clean output directory or explicitly enable incremental reuse. Module and staging receipts prevent artifacts from different builds from being mixed. `SHA256SUMS.txt` and the image receipts record the final hashes and packaging inputs. With matching kernel output, you can repackage `boot` and `system-dlkm` independently.
+`build-identity.json` records build inputs. `modules-receipt.json` and `staging-receipt.json` track modules and staging. `images-receipt.json` and `SHA256SUMS.txt` record image hashes. `all` also writes `build-receipt.json`. With matching kernel output, `boot` and `system-dlkm` can be repackaged independently.
 
 Staging sets file timestamps to the target's `source_date_epoch`. cpio uses reproducible mode, and EROFS fixes the UUID, timestamps, path order, and worker count. The EROFS packer reads `security.selinux` entries from a generated PAX archive so it can build labeled images without elevated privileges.
 

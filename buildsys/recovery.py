@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .catalog import read_module_list
+from .catalog import module_name_array, read_module_list
 from .common import PipelineError, run, temporary_directory
 
 
@@ -27,7 +27,13 @@ def recovery_inputs(target: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     if not value:
         return {}
     path = (target.parent / value).resolve()
-    return {"recovery_modules": read_module_list(path)}
+    excluded = set(manifest.get("modules", {}).get("exclude", []))
+    configured = module_name_array(
+        manifest.get("images", {}).get("vendor_boot", {}), "recovery_modules_extra"
+    )
+    modules = [*read_module_list(path), *configured]
+    modules = list(dict.fromkeys(name for name in modules if name not in excluded))
+    return {"recovery_modules": modules}
 
 
 def recovery_module_order(
