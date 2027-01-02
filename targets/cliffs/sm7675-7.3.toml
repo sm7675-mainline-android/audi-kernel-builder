@@ -110,7 +110,6 @@ mpam = { root = "msm", path = "drivers/soc/qcom/dcvs", config = "CONFIG_QTI_MPAM
 "icc-bcm-voter" = { root = "msm", path = "drivers/interconnect/qcom", config = "CONFIG_INTERCONNECT_QCOM_BCM_VOTER" }
 "icc-rpmh" = { root = "msm", path = "drivers/interconnect/qcom", config = "CONFIG_INTERCONNECT_QCOM_RPMH" }
 "llcc-qcom" = { root = "msm", path = "drivers/soc/qcom", config = "CONFIG_QCOM_LLCC", kcflags = ["-include {root:msm}/include/linux/soc/qcom/llcc-qcom.h"] }
-"ucsi_glink" = { root = "msm", path = "drivers/usb/typec/ucsi", config = "CONFIG_UCSI_QTI_GLINK", kcflags = ["-DCONFIG_LEGACY_PMIC_GLINK_API", "-include {root:compat}/pmic_glink_legacy.h"] }
 "qti_battery_charger" = { root = "msm", path = "drivers/power/supply", config = "CONFIG_QTI_BATTERY_CHARGER", kcflags = ["-DCONFIG_LEGACY_PMIC_GLINK_API", "-include {root:compat}/pmic_glink_legacy.h"] }
 
 [resolve.path_overrides."msm:drivers/rpmsg"]
